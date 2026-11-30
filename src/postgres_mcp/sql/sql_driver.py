@@ -1,19 +1,20 @@
 """SQL driver adapter for PostgreSQL connections."""
 
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
-from urllib.parse import urlparse
-from urllib.parse import urlunparse
 
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from typing_extensions import LiteralString
+
+from ..redaction import redact_exception
+from ..redaction import register_connection_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -111,53 +112,18 @@ async def reset_pooled_connection(conn: Any) -> None:
         await conn.set_autocommit(previous_autocommit)
 
 
-def obfuscate_password(text: str | None) -> str | None:
-    """
-    Obfuscate password in any text containing connection information.
-    Works on connection URLs, error messages, and other strings.
-    """
-    if text is None:
-        return None
-
-    if not text:
-        return text
-
-    # Try first as a proper URL
-    try:
-        parsed = urlparse(text)
-        if parsed.scheme and parsed.netloc and parsed.password:
-            # Replace password with asterisks in proper URL
-            netloc = parsed.netloc.replace(parsed.password, "****")
-            return urlunparse(parsed._replace(netloc=netloc))
-    except Exception:
-        pass
-
-    # Handle strings that contain connection strings but aren't proper URLs
-    # Match postgres://user:password@host:port/dbname pattern
-    url_pattern = re.compile(r"(postgres(?:ql)?:\/\/[^:]+:)([^@]+)(@[^\/\s]+)")
-    text = re.sub(url_pattern, r"\1****\3", text)
-
-    # Match connection string parameters (password=xxx)
-    # This simpler pattern captures password without quotes
-    param_pattern = re.compile(r'(password=)([^\s&;"\']+)', re.IGNORECASE)
-    text = re.sub(param_pattern, r"\1****", text)
-
-    # Match password in DSN format with single quotes
-    dsn_single_quote = re.compile(r"(password\s*=\s*')([^']+)(')", re.IGNORECASE)
-    text = re.sub(dsn_single_quote, r"\1****\3", text)
-
-    # Match password in DSN format with double quotes
-    dsn_double_quote = re.compile(r'(password\s*=\s*")([^"]+)(")', re.IGNORECASE)
-    text = re.sub(dsn_double_quote, r"\1****\3", text)
-
-    return text
-
-
 class DbConnPool:
     """Database connection manager using psycopg's connection pool."""
 
-    def __init__(self, connection_url: Optional[str] = None):
+    def __init__(self, connection_url: Optional[str] = None, timeout: float = 30.0):
+        """
+        Args:
+            connection_url: libpq connection string (URI or key=value).
+            timeout: seconds pool_connect waits for the first connection.
+        """
+        register_connection_secrets(connection_url)
         self.connection_url = connection_url
+        self.timeout = timeout
         self.pool: AsyncConnectionPool | None = None
         self._is_valid = False
         self._last_error = None
@@ -175,8 +141,21 @@ class DbConnPool:
             self._last_error = "Database connection URL not provided"
             raise ValueError(self._last_error)
 
+        # Register the credentials before anything can log or raise an error that quotes them.
+        register_connection_secrets(url)
+
         # Close any existing pool before creating a new one
         await self.close()
+
+        # A string libpq cannot parse can never connect. Reject it here rather than starting a pool
+        # that retries for `timeout` seconds and logs libpq's error, which can quote the password,
+        # on every attempt. The message is redacted and the original exception is not chained.
+        try:
+            conninfo_to_dict(url)
+        except Exception as e:
+            self._is_valid = False
+            self._last_error = f"Invalid connection string: {redact_exception(e).strip()}"
+            raise ValueError(self._last_error) from None
 
         try:
             # Configure connection pool with appropriate settings
@@ -184,6 +163,7 @@ class DbConnPool:
                 conninfo=url,
                 min_size=1,
                 max_size=5,
+                timeout=self.timeout,
                 open=False,  # Don't connect immediately, let's do it explicitly
                 configure=configure_pooled_connection,
                 reset=reset_pooled_connection,
@@ -203,12 +183,12 @@ class DbConnPool:
             return self.pool
         except Exception as e:
             self._is_valid = False
-            self._last_error = str(e)
+            self._last_error = redact_exception(e)
 
             # Clean up failed pool
             await self.close()
 
-            raise ValueError(f"Connection attempt failed: {obfuscate_password(str(e))}") from e
+            raise ValueError(f"Connection attempt failed: {self._last_error}") from e
 
     async def close(self) -> None:
         """Close the connection pool."""
@@ -312,7 +292,7 @@ class SqlDriver:
             # Mark pool as invalid if there was a connection issue
             if self.conn and self.is_pool:
                 self.conn._is_valid = False  # type: ignore
-                self.conn._last_error = str(e)  # type: ignore
+                self.conn._last_error = redact_exception(e)  # type: ignore
             elif self.conn and not self.is_pool:
                 self.conn = None
 
