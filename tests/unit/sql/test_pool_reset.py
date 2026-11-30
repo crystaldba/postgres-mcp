@@ -69,7 +69,8 @@ def _mock_connection(*, hypopg_schema: str | None = "public") -> tuple[MagicMock
     conn = MagicMock()
     conn.autocommit = False
     conn.set_autocommit = AsyncMock()
-    conn.info.parameter_status = MagicMock(return_value="on")
+    conn.info.parameter_status = MagicMock(side_effect={"standard_conforming_strings": "on", "client_encoding": "UTF8"}.get)
+    conn.info.encoding = "utf-8"
     calls: list[object] = []
 
     async def execute(query: object, *args: Any, **kwargs: Any) -> AsyncMock:
