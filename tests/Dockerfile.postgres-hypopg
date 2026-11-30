@@ -1,7 +1,7 @@
 ARG PG_VERSION=15
 FROM postgres:${PG_VERSION}
 
-# Pinned release tag of HypoPG. Bump deliberately (see CLAUDE.md); never build from master.
+# Pinned release tag of HypoPG. Bump it in tests/utils.py; never build from master.
 ARG HYPOPG_VERSION
 
 # Install build dependencies

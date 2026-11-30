@@ -12,7 +12,7 @@ from docker import errors as docker_errors
 
 logger = logging.getLogger(__name__)
 
-# HypoPG release tag baked into the test images. Bump deliberately (see CLAUDE.md);
+# HypoPG release tag baked into the test images. Bump deliberately and run the full matrix;
 # .github/workflows/hypopg-update-check.yml opens an issue when a newer release exists.
 HYPOPG_VERSION = "1.4.5"
 
