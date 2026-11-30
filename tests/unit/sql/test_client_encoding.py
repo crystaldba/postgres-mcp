@@ -171,7 +171,10 @@ async def _drop_database(admin: psycopg.AsyncConnection, dbname: str) -> None:
             return
         except psycopg.errors.ObjectInUse:
             if attempt == 9:
-                raise
+                cur = await admin.execute(
+                    "SELECT pid, application_name, state, backend_start, left(query, 200) FROM pg_stat_activity WHERE datname = %s", [dbname]
+                )
+                raise AssertionError(f"sessions still using {dbname}: {await cur.fetchall()}") from None
             await asyncio.sleep(1)
 
 
@@ -201,8 +204,10 @@ async def _check_case(url: str, expected_default: str) -> None:
     async with await psycopg.AsyncConnection.connect(url, autocommit=True) as raw:
         assert raw.info.parameter_status("client_encoding") == expected_default
         assert raw.info.encoding == JAPANESE_ENCODINGS[expected_default]
-        row = await (await raw.execute("SELECT '¥' AS yen, '‾' AS overline")).fetchone()
-        assert row == ("\\", "~")
+        # ascii() reports what the server read; decoding the text back is codec-dependent
+        # (shift_jis_2004 decodes 0x5C as U+00A5).
+        row = await (await raw.execute("SELECT ascii('¥'), ascii('‾')")).fetchone()
+        assert row == (ord("\\"), ord("~"))
 
     db_pool = DbConnPool(url)
     try:
