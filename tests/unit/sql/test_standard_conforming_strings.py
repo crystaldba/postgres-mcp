@@ -203,6 +203,8 @@ async def test_reset_fails_when_setting_not_reported_on():
 async def test_readonly_execution_refuses_connection_without_standard_conforming_strings(reported: str | None):
     connection = MagicMock()
     connection.info.parameter_status = MagicMock(return_value=reported)
+    # Fail fast if the check regresses: the mock cursor would otherwise loop in nextset().
+    connection.cursor = MagicMock(side_effect=AssertionError("cursor opened"))
     driver = SqlDriver(conn=MagicMock())
 
     with pytest.raises(ValueError, match="standard_conforming_strings"):

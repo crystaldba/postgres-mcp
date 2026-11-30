@@ -8,8 +8,7 @@ every pooled connection (when it is opened and after every DISCARD ALL reset), a
 restricted-mode execution refuses a connection that does not report it.
 """
 
-import asyncio
-import gc
+import logging
 import os
 from typing import Any
 from unittest.mock import AsyncMock
@@ -27,6 +26,7 @@ from postgres_mcp.sql.sql_driver import configure_pooled_connection
 from postgres_mcp.sql.sql_driver import reports_utf8_client_encoding
 from postgres_mcp.sql.sql_driver import reset_pooled_connection
 
+logger = logging.getLogger(__name__)
 DATABASE_URI = os.environ.get("DATABASE_URI")
 SET_UTF8 = "SET client_encoding = 'UTF8'"
 JAPANESE_ENCODINGS = {"EUC_JP": "euc_jp", "SJIS": "shift_jis", "SHIFT_JIS_2004": "shift_jis_2004"}
@@ -125,6 +125,8 @@ async def test_reset_fails_when_utf8_not_reported():
 @pytest.mark.asyncio
 async def test_readonly_execution_refuses_connection_without_utf8_client_encoding(client_encoding: str | None, encoding: str):
     connection, _ = _mock_connection(client_encoding, encoding)
+    # Fail fast if the check regresses: the mock cursor would otherwise loop in nextset().
+    connection.cursor = MagicMock(side_effect=AssertionError("cursor opened"))
     driver = SqlDriver(conn=MagicMock())
 
     with pytest.raises(ValueError, match="client_encoding"):
@@ -164,22 +166,21 @@ OVERLINE_PAYLOAD = "SELECT 'abc'::text‾lower($$B$$) AS t"
 
 
 async def _drop_database(admin: psycopg.AsyncConnection, dbname: str) -> None:
-    # The test closes every connection it opened, but after a failed query SqlDriver replaces
-    # its pool, and psycopg_pool returns connections through a worker task that closing the
-    # pool can drop, leaving that connection open until it is garbage collected. Collect, and
-    # retry for backends that are still exiting.
-    for attempt in range(10):
-        gc.collect()
-        try:
-            await admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(dbname)))
-            return
-        except psycopg.errors.ObjectInUse:
-            if attempt == 9:
-                cur = await admin.execute(
-                    "SELECT pid, application_name, state, backend_start, left(query, 200) FROM pg_stat_activity WHERE datname = %s", [dbname]
-                )
-                raise AssertionError(f"sessions still using {dbname}: {await cur.fetchall()}") from None
-            await asyncio.sleep(1)
+    """Drop a database this test created, never raising over the test's own result.
+
+    A pooled connection can outlive DbConnPool.close() (after a failed query SqlDriver replaces
+    its pool, and psycopg_pool may drop a pending connection return), and a failing test keeps
+    such a connection alive through its traceback. Like the standard_conforming_strings test,
+    terminate the sessions on this test's own database first, then drop it.
+    """
+    try:
+        await admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+            [dbname],
+        )
+        await admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(dbname)))
+    except Exception as e:
+        logger.warning("could not drop test database %s: %s", dbname, e)
 
 
 async def _create_database(admin: psycopg.AsyncConnection, admin_url: str, dbname: str, encoding: str, created: list[str]) -> str:
