@@ -9,6 +9,7 @@ restricted-mode execution refuses a connection that does not report it.
 """
 
 import asyncio
+import gc
 import os
 from typing import Any
 from unittest.mock import AsyncMock
@@ -163,9 +164,12 @@ OVERLINE_PAYLOAD = "SELECT 'abc'::text‾lower($$B$$) AS t"
 
 
 async def _drop_database(admin: psycopg.AsyncConnection, dbname: str) -> None:
-    # The test closes every connection it opened to the database first; backends that are still
-    # exiting can make DROP DATABASE fail briefly, so retry a few times.
+    # The test closes every connection it opened, but after a failed query SqlDriver replaces
+    # its pool, and psycopg_pool returns connections through a worker task that closing the
+    # pool can drop, leaving that connection open until it is garbage collected. Collect, and
+    # retry for backends that are still exiting.
     for attempt in range(10):
+        gc.collect()
         try:
             await admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(dbname)))
             return
