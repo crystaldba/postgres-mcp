@@ -142,10 +142,20 @@ class DatabaseTuningAdvisor(IndexTuningBase):
             if kept_cols:
                 table_columns[tbl] = kept_cols
 
+        # Columns used in WHERE/JOIN/HAVING (not only in ORDER BY), per table. Candidates put these
+        # first so that columns used only for sorting trail the filter columns.
+        filter_columns: dict[str, set[str]] = {}
+        for _q, stmt, _ in workload:
+            for tbl, cols in ConditionColumnCollector(include_order_by=False)(stmt).items():
+                filter_columns.setdefault(tbl, set()).update(cols)
+
         candidates = []
-        for table, cols in table_columns.items():
+        for table, cols in sorted(table_columns.items()):
             # TODO: Optimize by prioritizing columns from filters/joins; current approach generates all combinations
-            col_list = list(cols)
+            # A fixed column order (filter columns first, then by name) keeps candidates independent of
+            # the per-process hash seed; set iteration order used to decide it.
+            table_filter_columns = filter_columns.get(table, set())
+            col_list = sorted(cols, key=lambda c: (c not in table_filter_columns, c))
             for width in range(1, min(self.max_index_width, len(cols)) + 1):
                 for combo in combinations(col_list, width):
                     candidates.append(IndexRecommendation(table=table, columns=tuple(combo)))
@@ -163,18 +173,15 @@ class DatabaseTuningAdvisor(IndexTuningBase):
         self.dta_trace(f"Filtered to {len(filtered_candidates)} after removing existing indexes.")
         self.dta_trace(f"Filtered to {len(condition_filtered1)} after removing unused columns.")
         self.dta_trace(f"Filtered to {len(condition_filtered)} after removing long text columns.")
-        # Batch create all hypothetical indexes and store their size estimates
+        # Batch create hypothetical indexes and read sizes in one checkout so
+        # pool reset cannot drop HypoPG state between statements (issue #203).
         if len(condition_filtered) > 0:
             query = "SELECT hypopg_create_index({});" * len(condition_filtered)
-            await SafeSqlDriver.execute_param_query(
+            query += "SELECT index_name, hypopg_relation_size(indexrelid) as index_size FROM hypopg_list_indexes;"
+            result = await SafeSqlDriver.execute_param_query(
                 self.sql_driver,
                 query,
                 [idx.definition for idx in condition_filtered],
-            )
-
-            # Get estimated sizes without resetting indexes yet
-            result = await self.sql_driver.execute_query(
-                "SELECT index_name, hypopg_relation_size(indexrelid) as index_size FROM hypopg_list_indexes;"
             )
             if result is not None:
                 index_map = {r.cells["index_name"]: r.cells["index_size"] for r in result}
@@ -246,7 +253,9 @@ class DatabaseTuningAdvisor(IndexTuningBase):
             best_objective = current_objective
             best_time_improvement = 0
 
-            for candidate in candidate_indexes:
+            # Iterate in a stable order: set order depends on the per-process hash seed, and the
+            # selection below must not depend on it.
+            for candidate in sorted(candidate_indexes, key=lambda c: c.definition):
                 self.dta_trace(f"Evaluating candidate: {candidate_str([candidate])}")
                 # Calculate additional size from this index
                 index_size = await self._estimate_index_size(candidate.table, list(candidate.columns))
@@ -279,8 +288,17 @@ class DatabaseTuningAdvisor(IndexTuningBase):
                 # Calculate objective for this configuration
                 test_objective = math.log(test_time) + alpha * math.log(test_space)
 
-                # Select the index with the best time improvement that meets our threshold
-                if test_objective < best_objective and time_improvement > best_time_improvement:
+                # The objective must improve on the current configuration.
+                if test_objective >= current_objective:
+                    self.dta_trace(f"  - Skipping candidate: {candidate_str([candidate])} because it doesn't improve the objective")
+                    continue
+
+                # Select the index with the best time improvement that meets our threshold. Many
+                # candidates often tie on planner cost (e.g. extra trailing columns that do not change
+                # the plan); among those, prefer the lower objective, i.e. the smaller index.
+                if time_improvement > best_time_improvement or (
+                    best_index is not None and time_improvement == best_time_improvement and test_objective < best_objective
+                ):
                     self.dta_trace(f"  - Updating best candidate: {candidate_str([candidate])}")
                     best_index = candidate
                     best_time = test_time
@@ -659,10 +677,11 @@ class ConditionColumnCollector(ColumnCollector):
     WHERE, JOIN, HAVING conditions, and properly resolves column aliases.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, include_order_by: bool = True) -> None:
         super().__init__()
         self.condition_columns = {}  # Specifically for columns in conditions
         self.in_condition = False  # Flag to track if we're inside a condition
+        self.include_order_by = include_order_by  # Whether ORDER BY columns count as condition columns
 
     def __call__(self, node):
         super().__call__(node)
@@ -727,7 +746,7 @@ class ConditionColumnCollector(ColumnCollector):
                 self.in_condition = in_condition_cache
 
             # Process ORDER BY clause - also important for indexes
-            if hasattr(node, "sortClause") and node.sortClause:
+            if self.include_order_by and hasattr(node, "sortClause") and node.sortClause:
                 in_condition_cache = self.in_condition
                 self.in_condition = True
                 for sort_item in node.sortClause:

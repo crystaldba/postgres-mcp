@@ -881,7 +881,6 @@ async def test_multi_column_indexes(db_connection, setup_test_tables, create_dta
 
 
 @pytest.mark.asyncio
-@retry(max_attempts=3, delay=2)  # Add retry decorator for flaky test
 async def test_diminishing_returns(db_connection, create_dta):
     """Test that the DTA correctly implements the diminishing returns behavior."""
     dta = create_dta
@@ -936,7 +935,23 @@ async def test_diminishing_returns(db_connection, create_dta):
             force_readonly=False,
         )
 
-        # Force a thorough ANALYZE to ensure consistent statistics
+        # ANALYZE samples 300 * statistics_target rows at random; with the default target (100) that
+        # is 30000 of the 50000 rows, so planner estimates and costs differ from run to run. A target
+        # of 200 makes the sample the whole table, so the statistics (and costs) are deterministic.
+        await db_connection.execute_query(
+            """
+        ALTER TABLE large_table
+            ALTER COLUMN id SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col2 SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col3 SET STATISTICS 200,
+            ALTER COLUMN medium_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN medium_cardinality_col2 SET STATISTICS 200,
+            ALTER COLUMN low_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN low_cardinality_col2 SET STATISTICS 200;
+        """,
+            force_readonly=False,
+        )
         await db_connection.execute_query("ANALYZE VERBOSE large_table", force_readonly=False)
 
         # Create queries with different index benefits
@@ -1048,9 +1063,10 @@ async def test_diminishing_returns(db_connection, create_dta):
         # We should have found at least one recommendation for the high-improvement columns
         assert high_improvement_recommendations > 0, "No recommendations for high-improvement columns"
 
-        # We should have few or no recommendations for low-improvement columns
-        # Relaxed assertion to allow for occasional outliers
-        assert low_improvement_recommendations <= 1, (
+        # No index on medium_cardinality_col2 improves the workload by the 5% threshold, and when
+        # candidates tie on cost the advisor keeps the smallest one, so the column must not appear,
+        # not even as a trailing column of an index chosen for another query.
+        assert low_improvement_recommendations == 0, (
             f"Found {low_improvement_recommendations} recommendations for low-improvement columns despite diminishing returns threshold"
         )
 

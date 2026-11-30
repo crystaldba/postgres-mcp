@@ -4,6 +4,7 @@ from logging import getLogger
 from typing import Any
 from typing import Dict
 from typing import Set
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 from pglast import parse_sql
+from pglast.ast import SelectStmt
 
 from postgres_mcp.artifacts import ExplainPlanArtifact
 from postgres_mcp.index.dta_calc import ColumnCollector
@@ -134,9 +136,7 @@ async def test_generate_candidates(async_sql_driver, create_dta):
                 }
             )
         ],
-        # create index users.name
-        [MockCell({"indexrelid": 123})],
-        # pg_stat_statements
+        # hypopg_create_index + hypopg_list_indexes (one checkout; last statement)
         [MockCell({"index_name": "crystaldba_idx_users_name_1", "index_size": 81920})],
         # hypopg_reset
         [],
@@ -523,9 +523,7 @@ async def test_basic_workload_analysis(async_sql_driver):
                 }
             ),
         ],
-        # hypopg_create_index (for users.name, orders.user_id)
-        [MockCell({"indexrelid": 1554}), MockCell({"indexrelid": 1555})],
-        # hypopg_list_indexes
+        # hypopg_create_index + hypopg_list_indexes (one checkout; last statement)
         [
             MockCell({"index_name": "crystaldba_idx_users_name_1", "index_size": 8000}),
             MockCell(
@@ -1080,7 +1078,7 @@ async def test_enumerate_greedy_pareto_cost_benefit(async_sql_driver):
 
     # Create test queries
     q1 = "SELECT * FROM test_table WHERE col1 = 1"
-    queries = [(q1, parse_sql(q1)[0].stmt, 1.0)]
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
 
     # Create candidate indexes
     candidate_indexes = set()
@@ -1188,6 +1186,71 @@ async def test_enumerate_greedy_pareto_cost_benefit(async_sql_driver):
 
     # With 25% threshold, should include only the first 1 index
     assert len(final_indexes_higher_threshold) == 1
+
+
+@pytest.mark.asyncio
+async def test_enumerate_greedy_prefers_smallest_index_on_cost_tie(async_sql_driver):
+    """Candidates that tie on planner cost must resolve to the smallest index, not to set order.
+
+    Extra trailing columns often leave the plan cost unchanged; the advisor used to pick whichever
+    tied candidate the (hash-seed dependent) set iteration reached first.
+    """
+    dta = DatabaseTuningAdvisor(sql_driver=async_sql_driver, budget_mb=1000, max_runtime_seconds=120)
+    dta._check_time = MagicMock(return_value=False)  # type: ignore
+    dta.pareto_alpha = 2.0
+    dta.min_time_improvement = 0.05
+
+    narrow = IndexRecommendation(table="t", columns=("a",))
+    wide = [IndexRecommendation(table="t", columns=("a", f"pad{i}")) for i in range(8)]
+
+    async def mock_evaluate_cost(queries, config):
+        # Any configuration containing an index on leading column "a" costs the same.
+        return 700.0 if config else 1000.0
+
+    async def mock_index_size(table, columns):
+        return 1024 * 1024 * len(columns)
+
+    dta._evaluate_configuration_cost = AsyncMock(side_effect=mock_evaluate_cost)  # type: ignore
+    dta._estimate_index_size = AsyncMock(side_effect=mock_index_size)  # type: ignore
+    dta._get_table_size = AsyncMock(return_value=50 * 1024 * 1024)  # type: ignore
+
+    q1 = "SELECT * FROM t WHERE a = 1"
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
+    final_indexes, final_cost = await dta._enumerate_greedy(queries, set(), 1000.0, {narrow, *wide})  # type: ignore
+
+    assert final_indexes == {narrow}
+    assert final_cost == 700.0
+
+
+@pytest.mark.asyncio
+async def test_generate_candidates_puts_filter_columns_before_sort_columns(async_sql_driver, create_dta):
+    """Column order inside a candidate is fixed: filter columns first, ORDER BY-only columns last."""
+
+    async def mock_execute_query(query, *args, **kwargs):
+        if "information_schema.columns" in query:
+            return [
+                MockCell(
+                    {
+                        "table_name": "t",
+                        "column_name": col,
+                        "data_type": "integer",
+                        "character_maximum_length": None,
+                        "avg_width": 4,
+                        "potential_long_text": False,
+                    }
+                )
+                for col in ("a", "b")
+            ]
+        return []
+
+    async_sql_driver.execute_query = AsyncMock(side_effect=mock_execute_query)
+    dta = create_dta
+    q1 = "SELECT * FROM t WHERE b = 1 ORDER BY a"
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
+
+    candidates = await dta.generate_candidates(queries, set())
+
+    assert [c.columns for c in candidates] == [("b",), ("a",), ("b", "a")]
 
 
 def test_explain_plan_diff():
