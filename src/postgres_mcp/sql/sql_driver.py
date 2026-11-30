@@ -66,6 +66,39 @@ async def _force_standard_conforming_strings(conn: Any) -> None:
         raise RuntimeError(f"standard_conforming_strings is {value!r} after SET; the connection cannot be used")
 
 
+# pglast validates the query as Unicode text, and psycopg then encodes that text with the
+# connection's client encoding. In some client encodings a non-ASCII character becomes an ASCII
+# byte: Python's euc_jp, shift_jis and shift_jis_2004 codecs encode U+00A5 (yen sign) as 0x5C
+# (backslash) and U+203E (overline) as 0x7E (tilde), so the server would read a backslash or a
+# tilde where the validator saw an ordinary character. The client encoding defaults to the
+# database encoding and can also be set per database, per role or in the connection string, so
+# every pooled connection has it forced to UTF8 (which encodes every non-ASCII character as
+# non-ASCII bytes), and restricted-mode execution refuses a connection that does not report it.
+CLIENT_ENCODING = "client_encoding"
+_SET_CLIENT_ENCODING = "SET client_encoding = 'UTF8'"
+
+
+def reports_utf8_client_encoding(conn: Any) -> bool:
+    """Return True if the server has reported client_encoding UTF8 and psycopg encodes with UTF-8.
+
+    Like standard_conforming_strings, the value comes from libpq's ParameterStatus cache, which
+    psycopg also uses to choose the codec it encodes queries with, so this costs no round trip.
+    """
+    return conn.info.parameter_status(CLIENT_ENCODING) == "UTF8" and conn.info.encoding == "utf-8"
+
+
+async def _force_utf8_client_encoding(conn: Any) -> None:
+    """Set client_encoding to UTF8 for the session and check that the connection reports it.
+
+    Must be called with autocommit enabled so the setting is not tied to a transaction that could
+    be rolled back.
+    """
+    await conn.execute(_SET_CLIENT_ENCODING)
+    if not reports_utf8_client_encoding(conn):
+        value = conn.info.parameter_status(CLIENT_ENCODING)
+        raise RuntimeError(f"client_encoding is {value!r} after SET; the connection cannot be used")
+
+
 async def configure_pooled_connection(conn: Any) -> None:
     """Prepare a newly opened pooled connection.
 
@@ -82,6 +115,7 @@ async def configure_pooled_connection(conn: Any) -> None:
         await conn.set_autocommit(True)
         try:
             await _force_standard_conforming_strings(conn)
+            await _force_utf8_client_encoding(conn)
         finally:
             await conn.set_autocommit(previous_autocommit)
     except BaseException:
@@ -94,14 +128,15 @@ async def reset_pooled_connection(conn: Any) -> None:
 
     ``DISCARD ALL`` cannot run inside a transaction, and psycopg defaults to
     autocommit=False, so this callback temporarily enables autocommit. ``DISCARD ALL``
-    returns standard_conforming_strings to the session default, which may be off, so it is
-    set on again afterwards. Cleanup errors propagate so psycopg_pool discards the connection.
+    returns standard_conforming_strings and client_encoding to the session defaults, so both
+    are set again afterwards. Cleanup errors propagate so psycopg_pool discards the connection.
     """
     previous_autocommit = conn.autocommit
     await conn.set_autocommit(True)
     try:
         await conn.execute("DISCARD ALL")
         await _force_standard_conforming_strings(conn)
+        await _force_utf8_client_encoding(conn)
         result = await conn.execute(_HYPOPG_SCHEMA_QUERY)
         row = await result.fetchone()
         if row:
@@ -321,14 +356,16 @@ class SqlDriver:
     async def _execute_with_connection(self, connection, query, params, force_readonly) -> Optional[List[RowResult]]:
         """Execute query with the given connection."""
         transaction_started = False
-        if force_readonly and not reports_standard_conforming_strings(connection):
+        if force_readonly and not (reports_standard_conforming_strings(connection) and reports_utf8_client_encoding(connection)):
             # force_readonly is how SafeSqlDriver (restricted mode) executes validated SQL. Its
-            # validation is only meaningful if the server tokenizes the text the same way pglast
-            # does, which requires standard_conforming_strings = on. Fail closed otherwise.
-            value = connection.info.parameter_status(STANDARD_CONFORMING_STRINGS)
+            # validation is only meaningful if the server reads the same characters as pglast and
+            # tokenizes them the same way, which requires client_encoding UTF8 and
+            # standard_conforming_strings = on. Fail closed otherwise.
+            scs = connection.info.parameter_status(STANDARD_CONFORMING_STRINGS)
+            encoding = connection.info.parameter_status(CLIENT_ENCODING)
             raise ValueError(
-                f"Refusing to run a read-only query: the connection reports standard_conforming_strings={value!r}, "
-                "but restricted mode requires it to be 'on'."
+                f"Refusing to run a read-only query: the connection reports standard_conforming_strings={scs!r} "
+                f"and client_encoding={encoding!r}, but restricted mode requires 'on' and 'UTF8'."
             )
         try:
             async with connection.cursor(row_factory=dict_row) as cursor:

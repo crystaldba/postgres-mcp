@@ -40,7 +40,8 @@ def _mock_connection(reported: str | None = "on") -> tuple[MagicMock, list[objec
     conn.autocommit = False
     conn.set_autocommit = AsyncMock()
     conn.close = AsyncMock()
-    conn.info.parameter_status = MagicMock(return_value=reported)
+    conn.info.parameter_status = MagicMock(side_effect={"standard_conforming_strings": reported, "client_encoding": "UTF8"}.get)
+    conn.info.encoding = "utf-8"
     calls: list[object] = []
 
     async def execute(query: object, *args: Any, **kwargs: Any) -> AsyncMock:
@@ -158,7 +159,7 @@ async def test_configure_sets_standard_conforming_strings_in_autocommit():
 
     await configure_pooled_connection(conn)
 
-    assert calls == [SET_ON]
+    assert calls == [SET_ON, "SET client_encoding = 'UTF8'"]
     assert [c.args for c in conn.set_autocommit.await_args_list] == [(True,), (False,)]
     conn.close.assert_not_awaited()
 
