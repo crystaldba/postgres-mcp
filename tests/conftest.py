@@ -18,6 +18,9 @@ ALLOWED_STRICT_SKIPS = (
     "Skipping multi-column indexes test for now",
     "Skipping storage cost tradeoff test for now",
     "Skipping pareto optimal index selection test for now",
+    # Opt-in run of the standard_conforming_strings check against an operator-supplied server.
+    # The same check runs on every matrix version through the Docker fixture.
+    "DATABASE_URI is not set",
 )
 
 
