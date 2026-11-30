@@ -1,5 +1,6 @@
 """SQL utilities."""
 
+from ..redaction import obfuscate_password
 from .bind_params import ColumnCollector
 from .bind_params import SqlBindParams
 from .bind_params import TableAliasVisitor
@@ -12,7 +13,6 @@ from .index import IndexDefinition
 from .safe_sql import SafeSqlDriver
 from .sql_driver import DbConnPool
 from .sql_driver import SqlDriver
-from .sql_driver import obfuscate_password
 
 __all__ = [
     "ColumnCollector",

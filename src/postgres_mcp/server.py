@@ -7,6 +7,7 @@ import signal
 import sys
 from enum import Enum
 from typing import Any
+from typing import Dict
 from typing import List
 from typing import Literal
 from typing import Union
@@ -14,6 +15,7 @@ from typing import Union
 import mcp.types as types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.exceptions import UrlElicitationRequiredError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from pydantic import validate_call
@@ -31,15 +33,41 @@ from .index.index_opt_base import MAX_NUM_INDEX_TUNING_QUERIES
 from .index.llm_opt import LLMOptimizerTool
 from .index.presentation import TextPresentation
 from .network_exposure import exposure_warning
+from .redaction import install_log_redaction
+from .redaction import redact
+from .redaction import redact_exception
+from .redaction import redact_value
+from .redaction import register_connection_secrets
 from .sql import DbConnPool
 from .sql import SafeSqlDriver
 from .sql import SqlDriver
 from .sql import check_hypopg_installation_status
-from .sql import obfuscate_password
 from .top_queries import TopQueriesCalc
 
-# Initialize FastMCP with default settings
-mcp = FastMCP("postgres-mcp")
+
+class RedactingFastMCP(FastMCP):
+    """FastMCP server that removes the database credentials from every tool result.
+
+    Every tool call goes through ``call_tool``, so tools added later are covered without changes.
+    Error messages (including those of exceptions a tool does not catch itself, such as
+    analyze_db_health's) get value- and pattern-based redaction; successful results get value-based
+    redaction only, so query results that merely look like connection strings are not altered.
+    """
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Any:
+        try:
+            result = await super().call_tool(name, arguments)
+        except UrlElicitationRequiredError:
+            raise
+        except Exception as e:
+            raise ToolError(redact_exception(e)) from e
+        return redact_value(result)
+
+
+# Initialize FastMCP with default settings. Constructing it configures logging (a rich handler
+# on stderr), so log redaction is installed right after.
+mcp = RedactingFastMCP("postgres-mcp")
+install_log_redaction()
 
 # Constants
 PG_STAT_STATEMENTS = "pg_stat_statements"
@@ -81,8 +109,8 @@ def format_text_response(text: Any) -> ResponseType:
 
 
 def format_error_response(error: str) -> ResponseType:
-    """Format an error response."""
-    return format_text_response(f"Error: {error}")
+    """Format an error response. Credentials are removed from the message."""
+    return format_text_response(f"Error: {redact(error)}")
 
 
 @mcp.tool(
@@ -430,7 +458,7 @@ async def execute_sql(
         logger.error(f"Error executing query: {e}")
         # Raise so the MCP result carries isError=True and clients can tell a
         # failed or refused query from a successful one without parsing text.
-        raise ToolError(str(e)) from e
+        raise ToolError(redact_exception(e)) from e
 
 
 @mcp.tool(
@@ -649,13 +677,18 @@ async def main():
             "Error: No database URL provided. Please specify via 'DATABASE_URI' environment variable or command-line argument.",
         )
 
+    # Register the credentials before anything can log them, and attach the log filter to any
+    # handler installed since import.
+    register_connection_secrets(database_url)
+    install_log_redaction()
+
     # Initialize database connection pool
     try:
         await db_connection.pool_connect(database_url)
         logger.info("Successfully connected to database and initialized connection pool")
     except Exception as e:
         logger.warning(
-            f"Could not connect to database: {obfuscate_password(str(e))}",
+            f"Could not connect to database: {redact_exception(e)}",
         )
         logger.warning(
             "The MCP server will start but database operations will fail until a valid connection is established.",

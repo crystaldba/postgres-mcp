@@ -5,6 +5,7 @@ import pytest
 from dotenv import load_dotenv
 from utils import create_postgres_container
 
+from postgres_mcp.redaction import clear_registered_secrets
 from postgres_mcp.sql import reset_postgres_version_cache
 
 load_dotenv()
@@ -27,3 +28,10 @@ def reset_pg_version_cache():
     """Reset the PostgreSQL version cache before each test."""
     reset_postgres_version_cache()
     yield
+
+
+@pytest.fixture(autouse=True)
+def reset_registered_secrets():
+    """Forget connection secrets registered by a test, so they do not redact other tests' output."""
+    yield
+    clear_registered_secrets()

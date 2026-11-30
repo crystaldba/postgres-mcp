@@ -313,7 +313,7 @@ Checks are adapted from PgHero.
 src/postgres_mcp/
   server.py            Tool definitions, CLI parsing, transport startup, shutdown
   sql/
-    sql_driver.py      Connection pool, query execution, password obfuscation
+    sql_driver.py      Connection pool, query execution
     safe_sql.py        Restricted-mode validator and allowlists (SafeSqlDriver)
     bind_params.py     Replaces bind parameters with values sampled from statistics
     extension_utils.py Postgres version and extension detection
@@ -328,6 +328,7 @@ src/postgres_mcp/
   database_health/     One calculator per health check
   artifacts.py         Plan and error result types and their text rendering
   allowed_hosts.py     Host header checking for the HTTP transports
+  redaction.py         Removes the connection credentials from logs, errors and tool results
   network_exposure.py  Startup warning when an HTTP transport is bound beyond loopback
 ```
 
