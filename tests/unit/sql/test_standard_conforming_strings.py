@@ -234,22 +234,32 @@ async def test_unrestricted_execution_does_not_check_setting():
 
 async def _check_pooled_connections_force_setting_on(admin_url: str) -> None:
     """With a database whose default is standard_conforming_strings = off, connections obtained
-    through DbConnPool report on, both when first opened and after a pool reset."""
+    through DbConnPool report on, both when first opened and after a pool reset.
+
+    Postgres 19 and later reject standard_conforming_strings = off, so on those servers the
+    database keeps the default (on) and the checks that need it off are left out; the pool
+    must still report on, and restricted-mode execution must still treat a backslash literally."""
     dbname = "scs_off_" + os.urandom(4).hex()
     admin = await psycopg.AsyncConnection.connect(admin_url, autocommit=True)
     try:
         await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
-        await admin.execute(sql.SQL("ALTER DATABASE {} SET standard_conforming_strings = off").format(sql.Identifier(dbname)))
+        try:
+            await admin.execute(sql.SQL("ALTER DATABASE {} SET standard_conforming_strings = off").format(sql.Identifier(dbname)))
+            off_supported = True
+        except psycopg.errors.FeatureNotSupported:
+            assert admin.info.server_version >= 190000, "only Postgres 19 and later may refuse standard_conforming_strings = off"
+            off_supported = False
         url = make_conninfo(admin_url, dbname=dbname)
 
-        # Precondition: without the product's pool, a connection to this database has it off,
-        # and DISCARD ALL returns a SET value to that default.
-        async with await psycopg.AsyncConnection.connect(url, autocommit=True) as raw:
-            assert raw.info.parameter_status("standard_conforming_strings") == "off"
-            await raw.execute("SET standard_conforming_strings = on")
-            await raw.execute("DISCARD ALL")
-            row = await (await raw.execute("SHOW standard_conforming_strings")).fetchone()
-            assert row is not None and _text(row[0]) == "off"
+        if off_supported:
+            # Precondition: without the product's pool, a connection to this database has it off,
+            # and DISCARD ALL returns a SET value to that default.
+            async with await psycopg.AsyncConnection.connect(url, autocommit=True) as raw:
+                assert raw.info.parameter_status("standard_conforming_strings") == "off"
+                await raw.execute("SET standard_conforming_strings = on")
+                await raw.execute("DISCARD ALL")
+                row = await (await raw.execute("SHOW standard_conforming_strings")).fetchone()
+                assert row is not None and _text(row[0]) == "off"
 
         db_pool = DbConnPool(url)
         try:
@@ -262,7 +272,7 @@ async def _check_pooled_connections_force_setting_on(admin_url: str) -> None:
                     pid, setting = row
                     assert _text(setting) == "on"
                     assert conn.info.parameter_status("standard_conforming_strings") == "on"
-                    if seen:
+                    if seen and off_supported:
                         # Turn it off on a checked-out connection; the reset that runs when the
                         # connection is returned must turn it back on.
                         await conn.execute("SET standard_conforming_strings = off")
