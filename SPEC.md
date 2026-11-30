@@ -1,6 +1,6 @@
 # Postgres MCP Pro — Product Specification
 
-**Status:** Draft 1.
+**Revision:** 1 (see [Changelog](#14-changelog)).
 
 This document says what Postgres MCP Pro is for, what it promises, and how to decide whether a change belongs in it.
 It is written for contributors, and especially for AI agents working on the codebase.
@@ -149,9 +149,11 @@ Operators trust this server with their database, so protecting what goes into it
 
 - `SAFE-1` **Integrity.** In restricted mode, no tool call can modify user data or schema. This holds for any input string, given the trust assumptions above. "User data or schema" means tables, rows, and every other persistent object and setting in the database. It does not cover what Postgres records as a side effect of reading, such as usage statistics, or hypothetical indexes, which exist only within a session.
 - `SAFE-2` **Defense in depth.** Integrity is enforced by two independent layers: (a) the SQL is parsed and every statement and every node in its syntax tree is checked against an allowlist; (b) the statement runs in a read-only transaction. Neither layer is removed or bypassed because the other exists.
+  The two layers cover different things. The allowlist decides which statements and functions may run at all; it is the only layer that stops a function with effects outside the transaction. The read-only transaction stops writes by anything that does run, including code the allowlist cannot see into.
 - `SAFE-3` **Allowlist, not denylist.** Statement types, syntax node types, functions and extensions are permitted only if listed. Anything unknown is rejected. SQL that fails to parse is rejected.
 - `SAFE-4` **No escape from the transaction.** Statements that end or alter the transaction (`COMMIT`, `ROLLBACK`, `BEGIN`, `SET TRANSACTION`, and anything with the same effect) are rejected.
 - `SAFE-5` **Functions.** A function is added to the allowlist only if it cannot write, cannot execute SQL supplied as a string, cannot read or write the database host's file system, cannot open network connections, and cannot change the state of the session or of the database server. The one exception is the `hypopg` functions, which the tuning tools need and which alter only session-local hypothetical indexes. The pull request states why each added function meets this bar and adds a test.
+- `SAFE-13` **Parser agreement.** The database must read a statement the same way the validator did. Every connection has `standard_conforming_strings` forced on, and restricted mode refuses to run on a connection that does not report it on.
 - `SAFE-6` **Bounded execution.** Restricted-mode statements are subject to a time limit (30 seconds today).
 - `SAFE-7` **All tools, same driver.** Every tool obtains its database access through the mode-aware driver. No tool opens its own path to the database that skips restricted-mode checks.
 - `SAFE-8` **Honest annotations.** A tool is annotated read-only only if it cannot modify the database in the current mode.
@@ -342,7 +344,7 @@ A change is ready to merge when all of these hold:
 - `QA-2` New behavior and bug fixes come with a test that fails without the change.
 - `QA-3` Behavior that depends on Postgres is tested against real Postgres (the suite starts containers with `hypopg` and `pg_stat_statements`), not only against mocks.
 - `QA-4` A change to `safe_sql.py` includes tests for both directions: what must now be allowed, and bypass attempts that must still be rejected.
-- `QA-5` User-visible changes update the README and this spec in the same pull request.
+- `QA-5` User-visible changes update the README and this spec in the same pull request. A change to this spec adds an entry to its changelog.
 - `QA-6` Tests are never skipped, weakened or deleted to make a build pass.
 - `QA-7` In CI, a database test that cannot run is a failure, not a skip. A green build means the tests against real Postgres ran, on every supported version.
 - `QA-8` Tests are deterministic. A test that sometimes fails is fixed or its cause is found; it is not re-run until it passes.
@@ -400,7 +402,7 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `PRIN-5` | The message for a missing `hypopg` refers to an `execute_query` tool, which does not exist. | |
 | `SQL-4` | Restricted mode rejects some ordinary read-only SQL, such as `SIMILAR TO` and `LIKE` with a non-constant pattern. † | #155, #209 |
 | `SQL-5` | The tools that take SQL do not check that it is a single statement of the expected kind. | #161 |
-| `SAFE-5` | The function allowlist has not been audited against this bar. | |
+| `SAFE-5` | The function allowlist has not been fully audited against this bar. Two functions that executed query text were removed in #257; a first pass found other entries that change session state or read server paths. | |
 | `SAFE-6` | The time limit is enforced by the client; whether the statement is always canceled in the database needs verifying. The limit is not configurable. | #99 |
 | `SAFE-3` | The statement allowlist has entries with no recorded reason. `VACUUM` is accepted but cannot run inside a transaction. `ANALYZE` is accepted and does work on production tables. `PREPARE` and the cursor statements are accepted but serve no purpose. `CREATE EXTENSION` is accepted for a long list of extensions and relies on the read-only transaction to stop it. | |
 | `IF-3` | The stdio server does not exit when the client closes the stream; Docker containers accumulate. | #194, #175 |
@@ -411,7 +413,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `IDX-4` | Candidate generation can take hours on queries with long select lists. The time budget is checked only between search rounds, and candidate generation is not covered by it. † | #239 |
 | `IDX-3` | Recommended `CREATE INDEX` statements use unquoted, unqualified names, so they fail for mixed-case tables. † | |
 | `IDX-2` | The statistics check looks only at manual `ANALYZE`, so a database analyzed only by autovacuum is refused. `analyze_workload_indexes` does not check for `pg_stat_statements`. † | |
-| `IDX-5` | Multi-column candidate column order is chosen at random, and results depend on set ordering that varies between runs. | |
 | `IDX-6` | The `llm` method raises with more than one query. It uses the OpenAI client with the model fixed to `gpt-4o`, with no setting for model or endpoint. The tool description does not mark it experimental. | #212 |
 | `HLTH-2` | The bloat check reports no bloated indexes when none met the 100 MB minimum size. | #211 |
 | `HLTH-4` | Quoted object names are mishandled in health checks. | #109 |
@@ -422,7 +423,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `IF-5` | Inside the Docker image the entrypoint binds SSE to all interfaces without being asked. The README now tells operators to publish the port on loopback only. | |
 | `ARCH-1` | `server.py` contains the schema discovery queries and logic. | |
 | `QA-7` | Database tests are skipped, not failed, when Docker or an image is unavailable, so the suite can pass without running them. | |
-| `QA-8` | `test_diminishing_returns` passes on some runs and fails on others. † | |
 | `QA-9` | No test calls the tools through an MCP client session. | #206, #207 |
 | `QA-3` | The read-only transaction is tested only against mocks. † | |
 | `DIST-4` | There has been no release since 0.3.0. | #162 |
@@ -441,7 +441,7 @@ The safer default would be restricted. Changing it would silently break every ex
 The alternative is to tell operators to use a read-only database role and do nothing else. A role is the stronger control, and the documentation recommends it, but many operators will not set one up. Cost: the allowlist rejects some legitimate read-only SQL (`SQL-4`), needs upkeep as Postgres adds syntax and functions, and can only check what appears in the statement text.
 
 **The validator checks the SQL, then the original text is sent to the database.**
-The alternative is to send SQL re-rendered from the validator's own parse tree, so that the database can only ever see what was checked. That would remove every question of the two parsers disagreeing. Cost of the current choice: the server has to guarantee parser agreement by other means. Cost of the alternative: re-rendering can change the meaning of unusual queries, and would need its own test suite. Worth revisiting.
+The alternative is to send SQL re-rendered from the validator's own parse tree, so that the database can only ever see what was checked. That would remove every question of the two parsers disagreeing. Cost of the current choice: the server has to guarantee parser agreement by other means (`SAFE-13`), and can only do so for the differences it knows about. Cost of the alternative: re-rendering can change the meaning of unusual queries, and would need its own test suite. Worth revisiting.
 
 **Index benefit is estimated from the planner's cost model, not measured.**
 Hypothetical indexes make tuning fast and safe to run against production: nothing is built and no query is executed. Cost: a recommendation is only as good as the planner's statistics and cost model, and an estimated improvement is not a measured one. The agent or operator confirms on real data.
@@ -478,3 +478,13 @@ Things the project may do. Being listed here means it will be considered, not th
 - **Extensions and companion projects.** A way to add capabilities without growing the core, or a set of separate projects that build on it. Depends on learning how the project is used.
 - **Shared servers.** Several users with different entitlements on one server: authentication, and per-user access modes or database roles. Today the server assumes a single operator.
 - **Multiple databases.** More than one database per server (#114). Today there is exactly one, fixed at startup (`IF-1`).
+
+## 14. Changelog
+
+Changes to this specification. Changes to the software are recorded in the release notes, not here.
+
+A new revision is recorded when a requirement is added, removed or changed in meaning, or when a design trade-off or trust assumption changes. Edits to the known gaps and to wording do not need an entry.
+
+| Revision | Date | Change |
+|----------|------|--------|
+| 1 | 2026-11-30 | First version. |
