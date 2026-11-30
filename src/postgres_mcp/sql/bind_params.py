@@ -1,6 +1,7 @@
 # --- Parameter replacement ---
 
 import logging
+import math
 import re
 from typing import Any
 
@@ -14,11 +15,39 @@ from pglast.ast import SelectStmt
 from pglast.ast import SortBy
 from pglast.ast import SortGroupClause
 from pglast.visitors import Visitor
+from psycopg.sql import Literal
 
 from .safe_sql import SafeSqlDriver
 from .sql_driver import SqlDriver
 
 logger = logging.getLogger(__name__)
+
+_NUMBER = re.compile(r"^-?\d+(\.\d+)?([eE][-+]?\d+)?$")
+
+# Start of the clause that precedes a bind parameter: " where ", " and ", " or ", "," or "(".
+_CLAUSE_START = re.compile(r"\s(?:where|and|or)\s|,|\(", re.IGNORECASE)
+
+
+def sql_string_literal(value: Any) -> str:
+    """Render a value as a quoted SQL string literal."""
+    return Literal(str(value)).as_string()
+
+
+def sql_value(value: Any) -> str:
+    """Render a sample value taken from the database (e.g. from pg_stats) as SQL text.
+
+    Numbers are written as numeric literals (negative ones in parentheses); anything else is
+    quoted as a string literal, so a value cannot change the structure of the statement.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)) and (not isinstance(value, float) or math.isfinite(value)):
+        text = repr(value)
+    else:
+        text = str(value)
+        if not _NUMBER.match(text):
+            return sql_string_literal(text)
+    return f"({text})" if text.startswith("-") else text
 
 
 # --- Visitor Classes ---
@@ -360,8 +389,8 @@ class SqlBindParams:
                 # Replace both parameters in the BETWEEN clause
                 param1_pattern = r"\$" + param1
                 param2_pattern = r"\$" + param2
-                modified_query = re.sub(param1_pattern, str(lower_bound), modified_query)
-                modified_query = re.sub(param2_pattern, str(upper_bound), modified_query)
+                modified_query = re.sub(param1_pattern + r"\b", lambda _m, v=str(lower_bound): v, modified_query)
+                modified_query = re.sub(param2_pattern + r"\b", lambda _m, v=str(upper_bound): v, modified_query)
 
             # Now handle remaining parameters normally
             # Recompute matches after BETWEEN replacements
@@ -378,14 +407,9 @@ class SqlBindParams:
                 param_position = match.start()
 
                 # Extract a narrower context
-                clause_start = max(
-                    modified_query.rfind(" where ", 0, param_position),
-                    modified_query.rfind(" and ", 0, param_position),
-                    modified_query.rfind(" or ", 0, param_position),
-                    modified_query.rfind(",", 0, param_position),
-                    modified_query.rfind("(", 0, param_position),
-                    -1,
-                )
+                clause_start = -1
+                for clause_match in _CLAUSE_START.finditer(modified_query, 0, param_position):
+                    clause_start = clause_match.start()
 
                 if clause_start == -1:
                     clause_start = max(0, param_position - 100)
@@ -440,11 +464,11 @@ class SqlBindParams:
                     if isinstance(most_common, float):
                         # Small +/- adjustment around most common value
                         adjustment = abs(most_common) * 0.05 if most_common != 0 else 1
-                        return most_common - adjustment if is_lower else most_common + adjustment
+                        return sql_value(most_common - adjustment if is_lower else most_common + adjustment)
                     if isinstance(most_common, int):
                         # Small +/- adjustment around most common value
                         adjustment = abs(most_common) * 0.05 if most_common != 0 else 1
-                        return int(most_common - adjustment) if is_lower else int(most_common + adjustment)
+                        return sql_value(int(most_common - adjustment) if is_lower else int(most_common + adjustment))
                     elif isinstance(most_common, str) and most_common.isdigit():
                         # For string digits, convert and adjust
                         num_val = float(most_common)
@@ -452,11 +476,11 @@ class SqlBindParams:
                         return str(int(num_val - adjustment)) if is_lower else str(int(num_val + adjustment))
                     else:
                         # For non-numeric, just use most common
-                        return most_common
+                        return sql_value(most_common)
                 except (TypeError, ValueError):
                     logger.warning(f"Error adapting most common value: {most_common}")
                     # If adaptation fails, just use the value
-                    return most_common
+                    return sql_value(most_common)
 
         # Next, try histogram bounds focusing on central values
         histogram_bounds = stats.get("histogram_bounds")
@@ -471,12 +495,12 @@ class SqlBindParams:
             else:
                 bound_idx = min(len(histogram_bounds) - 1, median_idx + idx_offset)
 
-            return histogram_bounds[bound_idx]
+            return sql_value(histogram_bounds[bound_idx])
 
         # Fall back to standard statistics if available
         most_common = stats.get("most_common_vals", [None])[0] if stats.get("most_common_vals") else None
         if most_common is not None:
-            return most_common
+            return sql_value(most_common)
 
         # Use very conservative defaults as last resort
         if "int" in data_type or data_type in ["smallint", "integer", "bigint"]:
@@ -637,6 +661,7 @@ class SqlBindParams:
         # or a value in the middle of the range for range queries
 
         # Detect query operator context
+        context = context.lower()
         is_equality = "=" in context and "!=" not in context and "<>" not in context
         is_range = any(op in context for op in [">", "<", ">=", "<=", "between"])
         is_like = "like" in context
@@ -648,11 +673,11 @@ class SqlBindParams:
             elif common_vals and is_equality:
                 # Use the most common value for equality
                 sample = common_vals[0]
-                return f"'{sample}'"
+                return sql_string_literal(sample)
             elif common_vals:
                 # Use any sample value
                 sample = common_vals[0]
-                return f"'{sample}'"
+                return sql_string_literal(sample)
             else:
                 # Default string
                 return "'sample_value'"
@@ -670,15 +695,15 @@ class SqlBindParams:
                 if isinstance(bounds, list) and len(bounds) > 1:
                     middle_idx = len(bounds) // 2
                     value = bounds[middle_idx]
-                    return str(value)
+                    return sql_value(value)
             elif common_vals and is_equality:
                 # Use most common value for equality
-                return str(common_vals[0])
+                return sql_value(common_vals[0])
             elif histogram_bounds:
                 # Use a reasonable value from histogram
                 bounds = histogram_bounds
                 if isinstance(bounds, list) and len(bounds) > 0:
-                    return str(bounds[0])
+                    return sql_value(bounds[0])
 
             # Default numeric values by type
             if "int" in data_type:
@@ -729,7 +754,7 @@ class SqlBindParams:
             modified_query = query
 
             # Replace string parameters
-            modified_query = re.sub(r"like \$\d+", "like '%'", modified_query)
+            modified_query = re.sub(r"like \$\d+", "like '%'", modified_query, flags=re.IGNORECASE)
 
             # Context-aware replacements
             modified_query = re.sub(
@@ -749,8 +774,8 @@ class SqlBindParams:
             )
 
             # Replace numeric parameters in inequalities
-            modified_query = re.sub(r"(\d+) and \$\d+", r"\1 and 100", modified_query)
-            modified_query = re.sub(r"\$\d+ and (\d+)", r"1 and \1", modified_query)
+            modified_query = re.sub(r"(\d+) and \$\d+", r"\1 and 100", modified_query, flags=re.IGNORECASE)
+            modified_query = re.sub(r"\$\d+ and (\d+)", r"1 and \1", modified_query, flags=re.IGNORECASE)
             modified_query = re.sub(r">\s*\$\d+", "> 1", modified_query)
             modified_query = re.sub(r"<\s*\$\d+", "< 100", modified_query)
             modified_query = re.sub(r"=\s*\$\d+\b", "= 45", modified_query)
@@ -765,26 +790,27 @@ class SqlBindParams:
 
     def _context_replace(self, match, op: str):
         """Replace parameters based on column name context."""
-        col_name = match.group(1).lower()
+        original_col_name = match.group(1)
+        col_name = original_col_name.lower()
 
         # ID-like columns (numeric)
         if col_name.endswith("id") or col_name.endswith("_id") or col_name == "id":
-            return f"{col_name} {op} 46"
+            return f"{original_col_name} {op} 46"
 
         # Date/time columns
         if any(word in col_name for word in ["date", "time", "created", "updated"]):
-            return f"{col_name} {op} '2023-01-01'"
+            return f"{original_col_name} {op} '2023-01-01'"
 
         # Numeric-looking columns
         if any(word in col_name for word in ["amount", "price", "cost", "count", "num", "qty"]):
-            return f"{col_name} {op} 46.5"
+            return f"{original_col_name} {op} 46.5"
 
         # Status-like columns (likely string enums)
         if "status" in col_name or "type" in col_name or "state" in col_name:
-            return f"{col_name} {op} 'active'"
+            return f"{original_col_name} {op} 'active'"
 
         # Default to string for other columns
-        return f"{col_name} {op} 'sample_value'"
+        return f"{original_col_name} {op} 'sample_value'"
 
     def extract_columns(self, query: str) -> dict[str, set[str]]:
         """Extract columns from a query using improved visitors."""

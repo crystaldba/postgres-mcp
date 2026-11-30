@@ -469,9 +469,10 @@ async def test_explain_with_functional_hypothetical_indexes(mock_sql_driver):
     assert len(explain_calls) == 1
     explain_call = explain_calls[0]
 
-    # Verify the hypothetical indexes are created correctly with the expressions
+    # Verify the hypothetical indexes are created correctly with the expressions. Expressions are
+    # re-printed from their parse tree, so LOWER(x) appears as (lower(x)).
     assert "SELECT hypopg_reset();" in explain_call
     assert "hypopg_create_index" in explain_call
-    assert "LOWER(primary_title)" in explain_call
-    assert "LOWER(original_title)" in explain_call
-    assert "start_year DESC" in explain_call
+    assert "USING btree ((lower(primary_title)))" in explain_call
+    assert "USING btree ((lower(original_title)))" in explain_call
+    assert "USING btree (start_year DESC)" in explain_call

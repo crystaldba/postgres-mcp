@@ -98,29 +98,29 @@ class ExplainPlanTool:
             if not isinstance(hypothetical_indexes, list):
                 return ErrorResult(f"Expected list of index definitions, got {type(hypothetical_indexes)}")
 
-            for idx in hypothetical_indexes:
+            index_definitions = []
+            for position, idx in enumerate(hypothetical_indexes, start=1):
                 if not isinstance(idx, dict):
                     return ErrorResult(f"Expected dictionary for index definition, got {type(idx)}")
                 if "table" not in idx:
                     return ErrorResult("Missing 'table' in index definition")
                 if "columns" not in idx:
                     return ErrorResult("Missing 'columns' in index definition")
-                if not isinstance(idx["columns"], list):
-                    # Try to convert to list if it's not already
-                    try:
-                        idx["columns"] = list(idx["columns"]) if hasattr(idx["columns"], "__iter__") else [idx["columns"]]
-                    except Exception as e:
-                        return ErrorResult(f"Expected list for 'columns', got {type(idx['columns'])}: {e}")
-
-            # Convert the index definitions to IndexConfig objects
-            indexes = frozenset(
-                IndexDefinition(
-                    table=idx["table"],
-                    columns=tuple(idx["columns"]),
-                    using=idx.get("using", "btree"),
-                )
-                for idx in hypothetical_indexes
-            )
+                unknown_keys = set(idx) - {"table", "columns", "using", "schema"}
+                if unknown_keys:
+                    return ErrorResult(f"Hypothetical index #{position} has unknown keys: {', '.join(sorted(map(str, unknown_keys)))}")
+                try:
+                    index_definitions.append(
+                        IndexDefinition.from_spec(
+                            table=idx["table"],
+                            columns=idx["columns"],
+                            using=idx.get("using") or "btree",
+                            schema=idx.get("schema"),
+                        )
+                    )
+                except ValueError as e:
+                    return ErrorResult(f"Invalid hypothetical index #{position}: {e}")
+            indexes = frozenset(index_definitions)
 
             # Check if the query contains bind variables
             modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(sql_query)
