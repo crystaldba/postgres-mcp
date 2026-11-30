@@ -8,8 +8,8 @@ from dataclasses import field
 from typing import Any
 from typing import Iterable
 
-from pglast import parse_sql
 from pglast.ast import SelectStmt
+from psycopg.sql import Identifier
 
 from ..artifacts import calculate_improvement_multiple
 from ..explain import ExplainPlanTool
@@ -19,6 +19,9 @@ from ..sql import SqlBindParams
 from ..sql import SqlDriver
 from ..sql import TableAliasVisitor
 from ..sql import check_hypopg_installation_status
+from ..sql.statement_check import SELECT_STATEMENT_TYPES
+from ..sql.statement_check import SqlInputError
+from ..sql.statement_check import check_single_statement
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +267,12 @@ class IndexTuningBase(ABC):
                 logger.warning("No workload to analyze")
                 return session
 
-            session.workload = await self._validate_and_parse_workload(session.workload)
+            # Queries the caller passed in must all be valid; queries read from
+            # pg_stat_statements or a file that do not qualify are skipped.
+            session.workload = await self._validate_and_parse_workload(
+                session.workload,
+                reject_invalid=session.workload_source in ("args", "query_list"),
+            )
 
             query_weights = self._covert_workload_to_query_weights(session.workload)
 
@@ -284,6 +292,8 @@ class IndexTuningBase(ABC):
                 # Reset HypoPG only once at the end
                 await self.sql_driver.execute_query("SELECT hypopg_reset();")
 
+        except SqlInputError as e:
+            session.error = str(e)
         except Exception as e:
             logger.error(f"Error in workload analysis: {e}", exc_info=True)
             session.error = f"Error in workload analysis: {e}"
@@ -325,29 +335,46 @@ class IndexTuningBase(ABC):
         # All checks passed
         return None
 
-    async def _validate_and_parse_workload(self, workload: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Validate the workload to ensure it is analyzable."""
+    async def _validate_and_parse_workload(self, workload: list[dict[str, Any]], reject_invalid: bool = False) -> list[dict[str, Any]]:
+        """Validate the workload to ensure it is analyzable.
+
+        Each query must be exactly one SELECT statement. Only that statement's own text is kept,
+        so nothing after it reaches the EXPLAIN statements built later.
+
+        Args:
+            workload: entries with a "query" key
+            reject_invalid: raise SqlInputError for a query that is not exactly one SELECT
+                statement (used for queries supplied by the caller). Otherwise such queries are
+                skipped (used for queries read from pg_stat_statements, which may hold any
+                statement).
+        """
         validated_workload = []
-        for q in workload:
+        for position, q in enumerate(workload, start=1):
             query_text = q["query"]
-            if not query_text:
+            if not query_text or not str(query_text).strip():
                 logger.debug("Skipping empty query")
                 continue
-            query_text = query_text.strip().lower()
-
-            # Replace parameter placeholders with dummy values
-            query_text = await self._sql_bind_params.replace_parameters(query_text)
-
-            parsed = parse_sql(query_text)
-            if not parsed:
-                logger.debug(f"Skipping non-parseable query: {query_text[:50]}...")
+            what = f"Query #{position}"
+            try:
+                checked = check_single_statement(query_text, SELECT_STATEMENT_TYPES, what)
+                # Replace parameter placeholders with dummy values, then check the edited text again
+                replaced = await self._sql_bind_params.replace_parameters(checked.text)
+                if replaced != checked.text:
+                    checked = check_single_statement(
+                        replaced, SELECT_STATEMENT_TYPES, f"{what} (after bind parameters were replaced with sample values)"
+                    )
+            except SqlInputError as e:
+                if reject_invalid:
+                    raise
+                self.dta_trace(f"Skipping query: {e}")
                 continue
-            stmt = parsed[0].stmt
+
+            stmt = checked.node
             if not self._is_analyzable_stmt(stmt):
-                logger.debug(f"Skipping non-analyzable query: {query_text[:50]}...")
+                logger.debug(f"Skipping non-analyzable query: {checked.text[:50]}...")
                 continue
 
-            q["query"] = query_text
+            q["query"] = checked.text
             q["stmt"] = stmt
             validated_workload.append(q)
         return validated_workload
@@ -382,7 +409,9 @@ class IndexTuningBase(ABC):
 
         # Generate the plan using the static method
         explain_plan_tool = ExplainPlanTool(self.sql_driver)
-        plan = await explain_plan_tool.generate_explain_plan_with_hypothetical_indexes(query_text, indexes, False, self)
+        plan = await explain_plan_tool.generate_explain_plan_with_hypothetical_indexes(
+            query_text, indexes, False, self, allowed=SELECT_STATEMENT_TYPES
+        )
 
         # Cache the result
         self._explain_plans_cache[cache_key] = plan
@@ -654,7 +683,7 @@ class IndexTuningBase(ABC):
         """Estimate the size of a table if we can't get it from the database."""
         try:
             # Try a simple query to get row count and then estimate size
-            result = await SafeSqlDriver.execute_param_query(self.sql_driver, "SELECT count(*) as row_count FROM {}", [table])
+            result = await SafeSqlDriver.execute_param_query(self.sql_driver, "SELECT count(*) as row_count FROM {}", [Identifier(table)])
             if result and len(result) > 0 and len(result[0].cells) > 0:
                 row_count = int(result[0].cells["row_count"])
                 # Rough estimate: assume 1KB per row

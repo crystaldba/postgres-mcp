@@ -7,12 +7,19 @@ import re
 from typing import TYPE_CHECKING
 from typing import Any
 
+from pglast.ast import Node
+from pglast.ast import SelectStmt
+
 from ..artifacts import ErrorResult
 from ..artifacts import ExplainPlanArtifact
 from ..sql import IndexDefinition
 from ..sql import SafeSqlDriver
 from ..sql import SqlBindParams
 from ..sql import check_postgres_version_requirement
+from ..sql.statement_check import EXPLAINABLE_STATEMENT_TYPES
+from ..sql.statement_check import SqlInputError
+from ..sql.statement_check import check_explain_batch
+from ..sql.statement_check import check_single_statement
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +72,34 @@ class ExplainPlanTool:
         Returns:
             ExplainPlanArtifact or ErrorResult
         """
-        modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(sql_query)
+        try:
+            modified_sql_query, use_generic_plan = await self.prepare_statement(sql_query)
+        except SqlInputError as e:
+            return ErrorResult(str(e))
         return await self._run_explain_query(modified_sql_query, analyze=do_analyze, generic_plan=use_generic_plan)
+
+    async def prepare_statement(
+        self,
+        sql_query: str,
+        allowed: tuple[type[Node], ...] = EXPLAINABLE_STATEMENT_TYPES,
+        what: str = "The query to explain",
+    ) -> tuple[str, bool]:
+        """Check that ``sql_query`` is exactly one statement of an allowed kind and prepare it for EXPLAIN.
+
+        Returns the statement's own text (with bind parameters replaced by sample values when
+        needed) and whether GENERIC_PLAN should be used.
+
+        Raises:
+            SqlInputError: if the text is not exactly one allowed statement.
+        """
+        checked = check_single_statement(sql_query, allowed, what)
+        modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(checked.text)
+        if modified_sql_query != checked.text:
+            # Parameter replacement edits the text, so check the result again.
+            modified_sql_query = check_single_statement(
+                modified_sql_query, allowed, f"{what} (after bind parameters were replaced with sample values)"
+            ).text
+        return modified_sql_query, use_generic_plan
 
     async def explain_analyze(self, sql_query: str) -> ExplainPlanArtifact | ErrorResult:
         """
@@ -98,32 +131,35 @@ class ExplainPlanTool:
             if not isinstance(hypothetical_indexes, list):
                 return ErrorResult(f"Expected list of index definitions, got {type(hypothetical_indexes)}")
 
-            for idx in hypothetical_indexes:
+            index_definitions = []
+            for position, idx in enumerate(hypothetical_indexes, start=1):
                 if not isinstance(idx, dict):
                     return ErrorResult(f"Expected dictionary for index definition, got {type(idx)}")
                 if "table" not in idx:
                     return ErrorResult("Missing 'table' in index definition")
                 if "columns" not in idx:
                     return ErrorResult("Missing 'columns' in index definition")
-                if not isinstance(idx["columns"], list):
-                    # Try to convert to list if it's not already
-                    try:
-                        idx["columns"] = list(idx["columns"]) if hasattr(idx["columns"], "__iter__") else [idx["columns"]]
-                    except Exception as e:
-                        return ErrorResult(f"Expected list for 'columns', got {type(idx['columns'])}: {e}")
+                unknown_keys = set(idx) - {"table", "columns", "using", "schema"}
+                if unknown_keys:
+                    return ErrorResult(f"Hypothetical index #{position} has unknown keys: {', '.join(sorted(map(str, unknown_keys)))}")
+                try:
+                    index_definitions.append(
+                        IndexDefinition.from_spec(
+                            table=idx["table"],
+                            columns=idx["columns"],
+                            using=idx.get("using") or "btree",
+                            schema=idx.get("schema"),
+                        )
+                    )
+                except ValueError as e:
+                    return ErrorResult(f"Invalid hypothetical index #{position}: {e}")
+            indexes = frozenset(index_definitions)
 
-            # Convert the index definitions to IndexConfig objects
-            indexes = frozenset(
-                IndexDefinition(
-                    table=idx["table"],
-                    columns=tuple(idx["columns"]),
-                    using=idx.get("using", "btree"),
-                )
-                for idx in hypothetical_indexes
-            )
-
-            # Check if the query contains bind variables
-            modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(sql_query)
+            # Check the statement and replace bind variables if needed
+            try:
+                modified_sql_query, use_generic_plan = await self.prepare_statement(sql_query)
+            except SqlInputError as e:
+                return ErrorResult(str(e))
 
             # Generate the explain plan using the static method
             plan_data = await self.generate_explain_plan_with_hypothetical_indexes(modified_sql_query, indexes, use_generic_plan)
@@ -150,7 +186,13 @@ class ExplainPlanTool:
         """Check if a query contains LIKE expressions, which don't work with GENERIC_PLAN."""
         return bool(re.search(r"\bLIKE\b", query, re.IGNORECASE))
 
-    async def _run_explain_query(self, query: str, analyze: bool = False, generic_plan: bool = False) -> ExplainPlanArtifact | ErrorResult:
+    async def _run_explain_query(
+        self,
+        query: str,
+        analyze: bool = False,
+        generic_plan: bool = False,
+        allowed: tuple[type[Node], ...] = EXPLAINABLE_STATEMENT_TYPES,
+    ) -> ExplainPlanArtifact | ErrorResult:
         try:
             explain_options = ["FORMAT JSON"]
             if analyze:
@@ -159,8 +201,19 @@ class ExplainPlanTool:
                 explain_options.append("GENERIC_PLAN")
 
             explain_q = f"EXPLAIN ({', '.join(explain_options)}) {query}"
+            # Check the text that is sent, not only its parts.
+            inner = check_explain_batch(explain_q, prefix_statements=0, allowed=allowed, analyze=analyze)
             logger.debug(f"RUNNING EXPLAIN QUERY: {explain_q}")
-            rows = await self.sql_driver.execute_query(explain_q)  # type: ignore
+            if analyze:
+                # EXPLAIN ANALYZE executes the statement. Run it in a transaction that is always
+                # rolled back so that its changes are not kept; a SELECT also gets a READ ONLY
+                # transaction, so a write it attempts (for example through a data-modifying WITH
+                # or a function) fails. In restricted mode SafeSqlDriver refuses EXPLAIN ANALYZE.
+                rows = await self.sql_driver.execute_query_and_roll_back(explain_q, read_only=isinstance(inner, SelectStmt))  # type: ignore
+            else:
+                # Plain EXPLAIN only plans the statement; it still runs in a read-only transaction
+                # that is rolled back, so nothing evaluated during planning can write.
+                rows = await self.sql_driver.execute_query(explain_q, force_readonly=True)  # type: ignore
             if rows is None:
                 return ErrorResult("No results returned from EXPLAIN")
 
@@ -179,6 +232,8 @@ class ExplainPlanTool:
                 return ExplainPlanArtifact.from_json_data(plan_dict)
             except Exception as e:
                 return ErrorResult(f"Internal error converting explain plan - do not retry: {e}")
+        except SqlInputError as e:
+            return ErrorResult(str(e))
         except Exception as e:
             return ErrorResult(f"Error executing explain plan: {e}")
 
@@ -188,6 +243,7 @@ class ExplainPlanTool:
         indexes: frozenset[IndexDefinition],
         use_generic_plan: bool = False,
         dta=None,
+        allowed: tuple[type[Node], ...] = EXPLAINABLE_STATEMENT_TYPES,
     ) -> dict[str, Any]:
         """
         Generate an explain plan for a query with specified indexes.
@@ -217,19 +273,23 @@ class ExplainPlanTool:
                 explain_options.append("COSTS TRUE")
 
             explain_plan_query = f"{create_indexes_query}EXPLAIN ({', '.join(explain_options)}) {query_text}"
-            plan_result = await self.sql_driver.execute_query(explain_plan_query)  # type: ignore
+            # The server composes the HypoPG calls and the EXPLAIN; check that the result is exactly
+            # those statements, ending with one EXPLAIN of an allowed statement.
+            check_explain_batch(explain_plan_query, prefix_statements=1 + len(indexes), allowed=allowed, analyze=False)
+            # Planning only: run read-only and roll back. HypoPG keeps hypothetical indexes in
+            # backend memory, so creating them needs no write access.
+            plan_result = await self.sql_driver.execute_query(explain_plan_query, force_readonly=True)  # type: ignore
 
             # Extract the plan
             if plan_result and plan_result[0].cells.get("QUERY PLAN"):
                 plan_data = plan_result[0].cells.get("QUERY PLAN")
                 if isinstance(plan_data, list) and len(plan_data) > 0:
                     return plan_data[0]
-                else:
-                    dta.dta_trace(  # type: ignore
-                        f"      - plan_data is an empty list with plan_data type: {type(plan_data)}"
-                    )  # type: ignore
+                elif dta is not None:
+                    dta.dta_trace(f"      - plan_data is an empty list with plan_data type: {type(plan_data)}")
 
-            dta.dta_trace("      - returning empty plan")  # type: ignore
+            if dta is not None:
+                dta.dta_trace("      - returning empty plan")
             # Return empty plan if no result
             return {"Plan": {"Total Cost": float("inf")}}
 

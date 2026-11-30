@@ -2,9 +2,11 @@ import re
 from dataclasses import dataclass
 
 from psycopg.sql import Identifier
+from psycopg.sql import Literal
 
 from ..sql import SafeSqlDriver
 from ..sql import SqlDriver
+from ..sql.index import split_qualified_name
 
 
 @dataclass
@@ -101,16 +103,18 @@ class SequenceHealthCalc:
             # Determine max value based on column type
             max_value = 2147483647 if seq["column_type"] == "integer" else 9223372036854775807
 
-            # Get sequence attributes
+            # Get sequence attributes. has_sequence_privilege takes the sequence name as text, so
+            # the quoted identifier is passed as a string literal.
+            sequence_identifier = Identifier(schema, sequence)
             attrs = await SafeSqlDriver.execute_param_query(
                 self.sql_driver,
                 """
                 SELECT
-                    has_sequence_privilege('{}', 'SELECT') AS readable,
+                    has_sequence_privilege({}, 'SELECT') AS readable,
                     last_value
                 FROM {}
                 """,
-                [Identifier(schema, sequence), Identifier(schema, sequence)],
+                [Literal(sequence_identifier.as_string()), sequence_identifier],
             )
 
             if not attrs:
@@ -143,22 +147,21 @@ class SequenceHealthCalc:
         - nextval(('id_seq'::text)::regclass)
         - nextval('"UpperCaseSeq"'::regclass)
         - nextval('"Schema"."Seq"'::regclass)
+        - nextval('"my.seq"'::regclass)
 
-        Note: Sequence names containing literal dots (e.g., "my.seq") are not
-        supported and will be incorrectly parsed as schema.name.
+        The text inside the quotes is a regclass name as PostgreSQL prints it: parts that need
+        quoting are double-quoted, so double-quoted parts are exact names and dots inside them
+        are part of the name.
         """
-        # Extract the sequence reference from inside the single quotes
+        # Extract the sequence reference from inside the single quotes (with '' for a quote)
         # Handles both nextval('...') and nextval(('...'::text)::regclass)
-        match = re.search(r"nextval\(\(?'([^']+)'", default_value)
+        match = re.search(r"nextval\(\(?'((?:[^']|'')+)'", default_value)
         if not match:
             return "public", ""
 
-        clean_value = match.group(1)
-        # Remove quotes so sql.Identifier can add them correctly
-        clean_value = clean_value.replace('"', "")
-
-        # Split into schema and sequence
-        parts = clean_value.split(".")
-        if len(parts) == 1:
-            return "public", parts[0]  # Default to public schema
-        return parts[0], parts[1]
+        reference = match.group(1).replace("''", "'")
+        try:
+            schema, sequence = split_qualified_name(reference)
+        except ValueError:
+            return "public", ""
+        return (schema or "public"), sequence

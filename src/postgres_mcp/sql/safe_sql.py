@@ -1099,6 +1099,15 @@ class SafeSqlDriver(SqlDriver):
                 force_readonly=True,
             )
 
+    async def execute_query_and_roll_back(
+        self,
+        query: LiteralString,
+        read_only: bool,
+        params: list[Any] | None = None,
+    ) -> Optional[list[SqlDriver.RowResult]]:
+        """Validate and execute like execute_query: always read-only and rolled back."""
+        return await self.execute_query(query, params=params)
+
     @staticmethod
     def sql_to_query(sql: Composable) -> str:
         """Convert a SQL string to a query string."""

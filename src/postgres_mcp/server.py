@@ -330,25 +330,50 @@ async def get_object_details(
         return format_error_response(str(e))
 
 
+EXPLAIN_QUERY_DESCRIPTION = (
+    "Explains the execution plan for one SQL statement (SELECT, VALUES, INSERT, UPDATE, DELETE or MERGE), "
+    "showing how the database will execute it and provides detailed cost estimates. "
+    "Without analyze the statement is only planned, not executed."
+)
+
+EXPLAIN_QUERY_DESCRIPTION_UNRESTRICTED = (
+    EXPLAIN_QUERY_DESCRIPTION + " With analyze=true the statement IS executed (EXPLAIN ANALYZE) inside a transaction that is always "
+    "rolled back: changes it makes to tables are discarded, but effects a rollback cannot undo remain, such as sequence values "
+    "consumed and actions of functions that act outside the transaction. It takes as long and holds the same locks as running "
+    "the statement."
+)
+
+EXPLAIN_QUERY_DESCRIPTION_RESTRICTED = EXPLAIN_QUERY_DESCRIPTION + " analyze=true is not available in restricted mode."
+
+
+# Registered here with the annotations for the default (unrestricted) mode; main() registers it
+# again for the selected mode through register_access_mode_tools.
 @mcp.tool(
-    description="Explains the execution plan for a SQL query, showing how the database will execute it and provides detailed cost estimates.",
+    description=EXPLAIN_QUERY_DESCRIPTION_UNRESTRICTED,
     annotations=ToolAnnotations(
         title="Explain Query",
-        readOnlyHint=True,
+        readOnlyHint=False,
     ),
 )
 async def explain_query(
-    sql: str = Field(description="SQL query to explain"),
+    sql: str = Field(
+        description="Exactly one SQL statement to explain: SELECT, VALUES, INSERT, UPDATE, DELETE or MERGE. "
+        "Text containing more than one statement is rejected."
+    ),
     analyze: bool = Field(
-        description="When True, actually runs the query to show real execution statistics instead of estimates. "
-        "Takes longer but provides more accurate information.",
+        description="When True, executes the statement with EXPLAIN ANALYZE to report actual execution statistics instead of "
+        "estimates. In unrestricted mode this runs in a transaction that is always rolled back, so changes to tables are not "
+        "kept, but non-transactional effects (such as sequence values consumed) are. Not available in restricted mode.",
         default=False,
     ),
     hypothetical_indexes: list[dict[str, Any]] = Field(
         description="""A list of hypothetical indexes to simulate. Each index must be a dictionary with these keys:
-    - 'table': The table name to add the index to (e.g., 'users')
-    - 'columns': List of column names to include in the index (e.g., ['email'] or ['last_name', 'first_name'])
-    - 'using': Optional index method (default: 'btree', other options include 'hash', 'gist', etc.)
+    - 'table': The exact table name to add the index to (e.g., 'users' or 'OrderItems'); 'schema.table' is also accepted
+    - 'schema': Optional exact schema name (use it when the table name itself contains a dot)
+    - 'columns': List of exact column names to include in the index (e.g., ['email'] or ['last_name', 'first_name']).
+      An entry may instead be a single index expression or a column with options, e.g. 'lower(email)' or 'created_at DESC';
+      write a column name containing spaces or other special characters in double quotes, e.g. '"Order Date"'.
+    - 'using': Optional index method: btree (default), hash, gist, spgist, gin, brin or bloom
 
 Examples: [
     {"table": "users", "columns": ["email"], "using": "btree"},
@@ -415,6 +440,58 @@ If there is no hypothetical index, you can pass an empty list.""",
         return format_error_response(str(e))
 
 
+def register_access_mode_tools(mode: AccessMode) -> None:
+    """Register the tools whose description and annotations depend on the access mode.
+
+    A tool is annotated read-only only if it cannot modify the database in that mode. In
+    unrestricted mode explain_query can execute a statement with EXPLAIN ANALYZE; its table changes
+    are rolled back, but non-transactional effects are not, so it is not annotated read-only there.
+    """
+    for name in ("execute_sql", "explain_query"):
+        try:
+            mcp.remove_tool(name)
+        except ToolError:
+            pass  # not registered yet
+
+    if mode == AccessMode.UNRESTRICTED:
+        mcp.add_tool(
+            execute_sql,
+            description="Execute any SQL query",
+            annotations=ToolAnnotations(
+                title="Execute SQL",
+                destructiveHint=True,
+            ),
+        )
+        # readOnlyHint=False; destructiveHint is left unset, which MCP clients treat as
+        # possibly destructive, because functions the statement calls can act outside the
+        # rolled-back transaction.
+        mcp.add_tool(
+            explain_query,
+            description=EXPLAIN_QUERY_DESCRIPTION_UNRESTRICTED,
+            annotations=ToolAnnotations(
+                title="Explain Query",
+                readOnlyHint=False,
+            ),
+        )
+    else:
+        mcp.add_tool(
+            execute_sql,
+            description="Execute a read-only SQL query",
+            annotations=ToolAnnotations(
+                title="Execute SQL (Read-Only)",
+                readOnlyHint=True,
+            ),
+        )
+        mcp.add_tool(
+            explain_query,
+            description=EXPLAIN_QUERY_DESCRIPTION_RESTRICTED,
+            annotations=ToolAnnotations(
+                title="Explain Query",
+                readOnlyHint=True,
+            ),
+        )
+
+
 # Query function declaration without the decorator - we'll add it dynamically based on access mode
 async def execute_sql(
     sql: str = Field(description="SQL to run", default="all"),
@@ -461,7 +538,7 @@ async def analyze_workload_indexes(
 
 
 @mcp.tool(
-    description="Analyze a list of (up to 10) SQL queries and recommend optimal indexes",
+    description="Analyze a list of (up to 10) SQL queries and recommend optimal indexes. Each query must be exactly one SELECT statement.",
     annotations=ToolAnnotations(
         title="Analyze Query Indexes",
         readOnlyHint=True,
@@ -469,7 +546,7 @@ async def analyze_workload_indexes(
 )
 @validate_call
 async def analyze_query_indexes(
-    queries: list[str] = Field(description="List of Query strings to analyze"),
+    queries: list[str] = Field(description="List of queries to analyze; each must be exactly one SELECT statement"),
     max_index_size_mb: int = Field(description="Max index size in MB", default=10000),
     method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
@@ -619,25 +696,8 @@ async def main():
     global current_access_mode
     current_access_mode = AccessMode(args.access_mode)
 
-    # Add the query tool with a description and annotations appropriate to the access mode
-    if current_access_mode == AccessMode.UNRESTRICTED:
-        mcp.add_tool(
-            execute_sql,
-            description="Execute any SQL query",
-            annotations=ToolAnnotations(
-                title="Execute SQL",
-                destructiveHint=True,
-            ),
-        )
-    else:
-        mcp.add_tool(
-            execute_sql,
-            description="Execute a read-only SQL query",
-            annotations=ToolAnnotations(
-                title="Execute SQL (Read-Only)",
-                readOnlyHint=True,
-            ),
-        )
+    # Add the tools whose description and annotations depend on the access mode
+    register_access_mode_tools(current_access_mode)
 
     logger.info(f"Starting PostgreSQL MCP Server in {current_access_mode.upper()} mode")
 
