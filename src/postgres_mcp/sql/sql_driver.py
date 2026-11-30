@@ -293,6 +293,28 @@ class SqlDriver:
         Returns:
             List of RowResult objects or None on error
         """
+        return await self._dispatch(query, params, force_readonly=force_readonly)
+
+    async def execute_query_and_roll_back(
+        self,
+        query: LiteralString,
+        read_only: bool,
+        params: list[Any] | None = None,
+    ) -> Optional[List[RowResult]]:
+        """Execute a query in a transaction that is always rolled back, and return its results.
+
+        Used for EXPLAIN ANALYZE, which executes the statement it explains: changes the statement
+        makes to tables are discarded. Effects that a rollback cannot undo remain, for example
+        sequence values consumed by nextval() and actions of functions that work outside the
+        transaction. With ``read_only`` the transaction is also READ ONLY, so statements that try
+        to write fail instead.
+
+        The caller must pass a single statement (or statements it composed itself): a COMMIT inside
+        ``query`` would end the transaction early.
+        """
+        return await self._dispatch(query, params, force_readonly=read_only, roll_back=True)
+
+    async def _dispatch(self, query, params, force_readonly: bool, roll_back: bool = False) -> Optional[List[RowResult]]:
         try:
             if self.conn is None:
                 self.connect()
@@ -304,10 +326,10 @@ class SqlDriver:
                 # For pools, get a connection from the pool
                 pool = await self.conn.pool_connect()
                 async with pool.connection() as connection:
-                    return await self._execute_with_connection(connection, query, params, force_readonly=force_readonly)
+                    return await self._execute_with_connection(connection, query, params, force_readonly=force_readonly, roll_back=roll_back)
             else:
                 # Direct connection approach
-                return await self._execute_with_connection(self.conn, query, params, force_readonly=force_readonly)
+                return await self._execute_with_connection(self.conn, query, params, force_readonly=force_readonly, roll_back=roll_back)
         except Exception as e:
             # Mark pool as invalid if there was a connection issue
             if self.conn and self.is_pool:
@@ -318,8 +340,13 @@ class SqlDriver:
 
             raise e
 
-    async def _execute_with_connection(self, connection, query, params, force_readonly) -> Optional[List[RowResult]]:
-        """Execute query with the given connection."""
+    async def _execute_with_connection(self, connection, query, params, force_readonly, roll_back: bool = False) -> Optional[List[RowResult]]:
+        """Execute query with the given connection.
+
+        With force_readonly the query runs in a READ ONLY transaction that is rolled back. With
+        roll_back (and not force_readonly) it runs in a transaction with the session's default
+        access mode that is rolled back. Otherwise it is committed.
+        """
         transaction_started = False
         if force_readonly and not reports_standard_conforming_strings(connection):
             # force_readonly is how SafeSqlDriver (restricted mode) executes validated SQL. Its
@@ -332,9 +359,12 @@ class SqlDriver:
             )
         try:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                # Start read-only transaction
+                # Start a transaction that will be rolled back
                 if force_readonly:
                     await cursor.execute("BEGIN TRANSACTION READ ONLY")
+                    transaction_started = True
+                elif roll_back:
+                    await cursor.execute("BEGIN")
                     transaction_started = True
 
                 if params:
@@ -347,22 +377,22 @@ class SqlDriver:
                     pass
 
                 if cursor.description is None:  # No results (like DDL statements)
-                    if not force_readonly:
-                        await cursor.execute("COMMIT")
-                    elif transaction_started:
+                    if transaction_started:
                         await cursor.execute("ROLLBACK")
                         transaction_started = False
+                    else:
+                        await cursor.execute("COMMIT")
                     return None
 
                 # Get results from the last statement only
                 rows = await cursor.fetchall()
 
                 # End the transaction appropriately
-                if not force_readonly:
-                    await cursor.execute("COMMIT")
-                elif transaction_started:
+                if transaction_started:
                     await cursor.execute("ROLLBACK")
                     transaction_started = False
+                else:
+                    await cursor.execute("COMMIT")
 
                 return [SqlDriver.RowResult(cells=dict(row)) for row in rows]
 

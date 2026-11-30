@@ -20,6 +20,13 @@ async def mock_sql_driver():
     """Create a mock SQL driver for testing."""
     driver = MagicMock()
     driver.execute_query = AsyncMock()
+
+    # EXPLAIN ANALYZE goes through execute_query_and_roll_back; route it to execute_query so the
+    # tests can inspect one call list.
+    async def execute_query_and_roll_back(query, read_only, params=None):
+        return await driver.execute_query(query)
+
+    driver.execute_query_and_roll_back = AsyncMock(side_effect=execute_query_and_roll_back)
     return driver
 
 
@@ -107,7 +114,7 @@ async def test_explain_with_bind_variables(mock_sql_driver):
     }
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, *args, **kwargs):
         if query == "SHOW server_version":
             return version_response
         else:
@@ -162,7 +169,7 @@ async def test_explain_with_bind_variables_pg15(mock_sql_driver, monkeypatch):
     monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, *args, **kwargs):
         if query == "SHOW server_version":
             return version_response
         elif "EXPLAIN" in query and "id = 42" in query:
@@ -232,7 +239,7 @@ async def test_explain_analyze_with_bind_variables(mock_sql_driver, monkeypatch)
     monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return mock plan for the modified query
-    def side_effect(query):
+    def side_effect(query, *args, **kwargs):
         if "EXPLAIN" in query and "id = 42" in query:
             return [MockCell({"QUERY PLAN": [plan_data]})]
         return None
@@ -283,6 +290,9 @@ async def test_explain_analyze_success(mock_sql_driver):
     # Verify query was called with expected parameters
     call_args = mock_sql_driver.execute_query.call_args[0][0]
     assert "EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users" in call_args
+    # EXPLAIN ANALYZE of a SELECT runs in a read-only transaction that is rolled back
+    mock_sql_driver.execute_query_and_roll_back.assert_called_once()
+    assert mock_sql_driver.execute_query_and_roll_back.call_args.kwargs["read_only"] is True
 
     # Verify result is as expected
     assert isinstance(result, ExplainPlanArtifact)
@@ -377,7 +387,7 @@ async def test_explain_with_like_and_bind_variables_pg16(mock_sql_driver, monkey
     monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, *args, **kwargs):
         if query == "SHOW server_version":
             return version_response
         elif "EXPLAIN" in query and "LIKE '%John%'" in query:
@@ -431,7 +441,7 @@ async def test_explain_with_functional_hypothetical_indexes(mock_sql_driver):
     }
 
     # Mock the hypopg_reset and hypopg_create_index calls
-    def side_effect(query):
+    def side_effect(query, *args, **kwargs):
         if "hypopg_" in query or "EXPLAIN" in query:
             return [MockCell({"QUERY PLAN": [plan_data]})]
         return None

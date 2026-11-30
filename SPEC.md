@@ -228,7 +228,7 @@ postgres-mcp [DATABASE_URL] [--access-mode MODE] [--transport TRANSPORT] [host/p
 | `analyze_query_indexes` | `queries` (1 to 10), `max_index_size_mb`, `method` | `hypopg` | Recommend indexes for given queries. |
 | `analyze_db_health` | `health_type` (comma-separated: `index`, `connection`, `vacuum`, `sequence`, `replication`, `buffer`, `constraint`, `all`; default `all`) | | Run health checks. |
 
-`execute_sql` is registered at startup with a description and annotations that match the access mode (destructive in unrestricted mode, read-only in restricted mode).
+`execute_sql` is registered at startup with a description and annotations that match the access mode (destructive in unrestricted mode, read-only in restricted mode). So is `explain_query`: in unrestricted mode `analyze=true` executes the statement in a transaction that is rolled back, which does not undo non-transactional effects, so it is not annotated read-only there.
 
 ## 6. Behavior by area
 
@@ -401,7 +401,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `PRIN-4` | A restricted-mode refusal returns only "Error validating query" without the reason. The timeout message suggests raising a timeout that cannot be set. | |
 | `PRIN-5` | The message for a missing `hypopg` refers to an `execute_query` tool, which does not exist. | |
 | `SQL-4` | Restricted mode rejects some ordinary read-only SQL, such as `SIMILAR TO` and `LIKE` with a non-constant pattern. † | #155, #209 |
-| `SQL-5` | The tools that take SQL do not check that it is a single statement of the expected kind. | #161 |
 | `SAFE-5` | The function allowlist has not been fully audited against this bar. Two functions that executed query text were removed in #257; a first pass found other entries that change session state or read server paths. | |
 | `SAFE-6` | The time limit is enforced by the client; whether the statement is always canceled in the database needs verifying. The limit is not configurable. | #99 |
 | `SAFE-3` | The statement allowlist has entries with no recorded reason. `VACUUM` is accepted but cannot run inside a transaction. `ANALYZE` is accepted and does work on production tables. `PREPARE` and the cursor statements are accepted but serve no purpose. `CREATE EXTENSION` is accepted for a long list of extensions and relies on the read-only transaction to stop it. | |
@@ -411,7 +410,7 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies; `main` fails on Python 3.14. | #237, #204 |
 | `TOP-2` | `get_top_queries` and `analyze_workload_indexes` do not filter by database. | #210 |
 | `IDX-4` | Candidate generation can take hours on queries with long select lists. The time budget is checked only between search rounds, and candidate generation is not covered by it. † | #239 |
-| `IDX-3` | Recommended `CREATE INDEX` statements use unquoted, unqualified names, so they fail for mixed-case tables. † | |
+| `IDX-3` | Recommended `CREATE INDEX` statements are not schema-qualified: the advisor keys tables by name only, so tables of the same name in different schemas are not told apart. | |
 | `IDX-2` | The statistics check looks only at manual `ANALYZE`, so a database analyzed only by autovacuum is refused. `analyze_workload_indexes` does not check for `pg_stat_statements`. † | |
 | `IDX-6` | The `llm` method raises with more than one query. It uses the OpenAI client with the model fixed to `gpt-4o`, with no setting for model or endpoint. The tool description does not mark it experimental. | #212 |
 | `HLTH-2` | The bloat check reports no bloated indexes when none met the 100 MB minimum size. | #211 |
