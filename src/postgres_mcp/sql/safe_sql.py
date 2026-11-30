@@ -878,8 +878,12 @@ class SafeSqlDriver(SqlDriver):
         self.sql_driver = sql_driver
         self.timeout = timeout
 
-    def _validate_node(self, node: Node) -> None:
-        """Recursively validate a node and all its children"""
+    def _validate_node(self, node: Node, field_names: set[str]) -> None:
+        """Recursively validate a node and all its children.
+
+        Field-selection names that are not allowed functions are added to field_names for
+        execute_query to check against pg_proc.
+        """
         # Check if node type is allowed
         if not isinstance(node, tuple(self.ALLOWED_NODE_TYPES)):
             raise ValueError(f"Node type {type(node)} is not allowed")
@@ -904,6 +908,13 @@ class SafeSqlDriver(SqlDriver):
             unqualified_name = match.group(1) if match else func_name
             if unqualified_name not in self.ALLOWED_FUNCTIONS:
                 raise ValueError(f"Function {func_name} is not allowed")
+
+        # PostgreSQL reads the field selection (expr).name as the call name(expr) when name is
+        # not a field of expr's type, so a selected name may be a function call.
+        if isinstance(node, A_Indirection):
+            for item in node.indirection or ():
+                if isinstance(item, String) and item.sval not in self.ALLOWED_FUNCTIONS:
+                    field_names.add(str(item.sval))
 
         # Reject SELECT statements with locking clauses
         if isinstance(node, SelectStmt) and getattr(node, "lockingClause", None):
@@ -932,9 +943,9 @@ class SafeSqlDriver(SqlDriver):
                 # Skip attributes that don't exist (this is normal in pglast)
                 continue
 
-            self._validate_children(attr)
+            self._validate_children(attr, field_names)
 
-    def _validate_children(self, value: object) -> None:
+    def _validate_children(self, value: object, field_names: set[str]) -> None:
         """Validate a node attribute, descending through lists and tuples at any depth.
 
         pglast represents some C ``List*`` of ``List*`` values as nested tuples
@@ -943,13 +954,18 @@ class SafeSqlDriver(SqlDriver):
         still go through the allowlist checks.
         """
         if isinstance(value, Node):
-            self._validate_node(value)
+            self._validate_node(value, field_names)
         elif isinstance(value, (list, tuple)):
             for item in value:
-                self._validate_children(item)
+                self._validate_children(item, field_names)
 
-    def _validate(self, query: str) -> None:
-        """Validate query is safe to execute"""
+    def _validate(self, query: str) -> set[str]:
+        """Validate query is safe to execute.
+
+        Returns the field-selection names that are not allowed functions; the caller must
+        check them with _reject_field_selection_functions before executing the query.
+        """
+        field_names: set[str] = set()
         try:
             # Parse the SQL using pglast
             parsed = pglast.parse_sql(query)
@@ -973,12 +989,35 @@ class SafeSqlDriver(SqlDriver):
                             raise ValueError(
                                 "Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received: " + str(stmt)
                             )
-                    self._validate_node(stmt)
+                    self._validate_node(stmt, field_names)
             except Exception as e:
                 raise ValueError(f"Error validating query: {query}") from e
 
         except pglast.parser.ParseError as e:
             raise ValueError("Failed to parse SQL statement") from e
+
+        return field_names
+
+    async def _reject_field_selection_functions(self, field_names: set[str]) -> None:
+        """Reject field selections that name a function outside ALLOWED_FUNCTIONS.
+
+        A name that pg_proc has in any schema is treated as a call; a name it does not have
+        can only be a real field (or an error). Names are compared exactly, as PostgreSQL
+        resolves them. If the lookup fails, the query is rejected.
+        """
+        try:
+            rows = await self.sql_driver.execute_query(
+                "SELECT DISTINCT proname::text AS proname FROM pg_catalog.pg_proc WHERE proname::text = ANY(%s::text[])",
+                params=[sorted(field_names)],
+                force_readonly=True,
+            )
+        except Exception as e:
+            raise ValueError("Could not check field selections against the function catalog; query rejected") from e
+        if rows is None:
+            raise ValueError("Could not check field selections against the function catalog; query rejected")
+        functions = sorted(str(row.cells["proname"]) for row in rows)
+        if functions:
+            raise ValueError(f"Function {', '.join(functions)} is not allowed (PostgreSQL calls it for the field selection (expr).name)")
 
     async def execute_query(
         self,
@@ -987,7 +1026,9 @@ class SafeSqlDriver(SqlDriver):
         force_readonly: bool = True,  # do not use value passed in
     ) -> Optional[list[SqlDriver.RowResult]]:  # noqa: UP007
         """Execute a query after validating it is safe"""
-        self._validate(query)
+        field_names = self._validate(query)
+        if field_names:
+            await self._reject_field_selection_functions(field_names)
 
         # NOTE: Always force readonly=True in SafeSqlDriver regardless of what was passed
         if self.timeout:
