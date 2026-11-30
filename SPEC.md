@@ -402,9 +402,8 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `PRIN-5` | The message for a missing `hypopg` refers to an `execute_query` tool, which does not exist. | |
 | `SQL-4` | Restricted mode rejects some ordinary read-only SQL, such as `SIMILAR TO` and `LIKE` with a non-constant pattern. † | #155, #209 |
 | `SQL-5` | The tools that take SQL do not check that it is a single statement of the expected kind. | #161 |
-| `SAFE-5` | The function allowlist has not been fully audited against this bar. Two functions that executed query text were removed in #257; a first pass found other entries that change session state or read server paths. | |
+| `SAFE-5` | Some allowlisted functions meet the bar only in part and await a maintainer decision: `pg_control_*`, `pg_current_logfile` and `pg_tablespace_location` read fixed files or links in the data directory, and `hypopg_hide_index` hides a real index for the rest of the session, which `DISCARD ALL` and `hypopg_reset()` may not undo. † | |
 | `SAFE-6` | The time limit is enforced by the client; whether the statement is always canceled in the database needs verifying. The limit is not configurable. | #99 |
-| `SAFE-3` | The statement allowlist has entries with no recorded reason. `VACUUM` is accepted but cannot run inside a transaction. `ANALYZE` is accepted and does work on production tables. `PREPARE` and the cursor statements are accepted but serve no purpose. `CREATE EXTENSION` is accepted for a long list of extensions and relies on the read-only transaction to stop it. | |
 | `IF-3` | The stdio server does not exit when the client closes the stream; Docker containers accumulate. | #194, #175 |
 | `DIST-1` | The latest release (0.3.0) predates Streamable HTTP and several security fixes. | #162, #141, #174 |
 | `DIST-2` | The Docker entrypoint sets a public bind address for SSE but not for Streamable HTTP. | #142 |

@@ -633,11 +633,12 @@ async def test_extension_check_query(safe_driver, mock_sql_driver):
 
 
 @pytest.mark.asyncio
-async def test_create_extension_query(safe_driver, mock_sql_driver):
-    """Test that CREATE EXTENSION queries are allowed"""
+async def test_create_extension_query_blocked(safe_driver, mock_sql_driver):
+    """CREATE EXTENSION is rejected, even for an extension the tools use"""
     query = "CREATE EXTENSION IF NOT EXISTS hypopg"
-    await safe_driver.execute_query(query)
-    mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True)
+    with pytest.raises(ValueError, match="Error validating query"):
+        await safe_driver.execute_query(query)
+    mock_sql_driver.execute_query.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -900,5 +901,102 @@ async def test_text_search_functions_taking_query_text_are_blocked(safe_driver, 
 )
 async def test_ordinary_text_search_functions_still_permitted(safe_driver, mock_sql_driver, query):
     """Text-search functions that do not take a query string keep working"""
+    await safe_driver.execute_query(query)
+    mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "func_name"),
+    [
+        # Changes the session's random() seed; the change survives rollback and DISCARD ALL
+        ("SELECT setseed(0.5)", "setseed"),
+        ("SELECT pg_catalog.setseed(0.5)", "setseed"),
+        ("SELECT random() FROM (SELECT setseed(0.5)) AS s", "setseed"),
+        # Assigns a transaction ID, which advances the server's XID counter even when rolled back
+        ("SELECT pg_current_xact_id()", "pg_current_xact_id"),
+        ("SELECT PG_CATALOG.PG_CURRENT_XACT_ID()", "pg_current_xact_id"),
+        # Read WAL summary files and the summaries directory in the data directory
+        ("SELECT * FROM pg_available_wal_summaries()", "pg_available_wal_summaries"),
+        ("SELECT * FROM pg_wal_summary_contents(1, '0/0', '0/1000000')", "pg_wal_summary_contents"),
+    ],
+)
+async def test_functions_outside_restricted_bar_are_blocked(safe_driver, mock_sql_driver, query, func_name):
+    """Functions that change session or server state, or read data-directory files, are rejected"""
+    with pytest.raises(ValueError, match="Error validating query") as exc_info:
+        await safe_driver.execute_query(query)
+    assert f"{func_name} is not allowed" in _validation_cause(exc_info)
+    mock_sql_driver.execute_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        # VACUUM cannot run in a transaction block; ANALYZE changes pg_class estimates and
+        # analyze counters even when the transaction is rolled back
+        "ANALYZE",
+        "ANALYZE users",
+        "ANALYZE VERBOSE users (id)",
+        "VACUUM",
+        "VACUUM ANALYZE users",
+        "VACUUM (FULL) users",
+        # CREATE EXTENSION is always refused in a read-only transaction
+        "CREATE EXTENSION IF NOT EXISTS pg_stat_statements",
+        "CREATE EXTENSION dblink",
+        # Prepared statements outlive the rolled-back transaction as session state
+        "PREPARE p AS SELECT 1",
+        "PREPARE p (int) AS SELECT $1",
+        "DEALLOCATE ALL",
+        "DEALLOCATE p",
+        # Cursors serve no purpose within one rolled-back transaction
+        "DECLARE c CURSOR FOR SELECT 1",
+        "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+        "EXPLAIN DECLARE c CURSOR FOR SELECT 1",
+        "FETCH ALL FROM c",
+        "MOVE NEXT IN c",
+        "CLOSE c",
+        "CLOSE ALL",
+        # NOTIFY can only appear as a top-level statement or in a rule action
+        "NOTIFY chan",
+        "NOTIFY chan, 'payload'",
+        # A removed statement is rejected when it follows an allowed one
+        "SELECT 1; ANALYZE users",
+        "SELECT 1; PREPARE p AS SELECT 1",
+    ],
+)
+async def test_statements_outside_restricted_allowlist_are_blocked(safe_driver, mock_sql_driver, query):
+    """Statement types that are not needed for read-only tool calls are rejected"""
+    with pytest.raises(ValueError, match="Error validating query"):
+        await safe_driver.execute_query(query)
+    mock_sql_driver.execute_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM users WHERE id = 1",
+        "EXPLAIN (FORMAT JSON) SELECT * FROM users WHERE id = 1",
+        "EXPLAIN (COSTS OFF, GENERIC_PLAN) SELECT * FROM users WHERE id = $1",
+        "SHOW search_path",
+        "SHOW ALL",
+        "SELECT random(), random_normal(), gen_random_uuid()",
+        "SELECT pg_relation_size('users'), pg_total_relation_size('users'), pg_database_size(current_database())",
+        "SELECT checkpoint_time, next_xid FROM pg_control_checkpoint()",
+        "SELECT pg_current_snapshot(), pg_is_in_recovery(), pg_postmaster_start_time()",
+        "SELECT spcname, pg_tablespace_location(oid) FROM pg_tablespace",
+        "SELECT pg_input_is_valid('42', 'int4'), message FROM pg_input_error_info('x', 'int4')",
+        "SELECT * FROM xmltable('/r/i' PASSING '<r><i>1</i></r>' COLUMNS v int PATH '.')",
+        "SELECT xpath('/a/text()', '<a>1</a>'::xml)",
+        "SELECT currval('users_id_seq')",
+        "SELECT query, calls, total_exec_time FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10",
+        "SELECT * FROM hypopg_create_index('CREATE INDEX ON users (id)')",
+        "SELECT hypopg_relation_size(indexrelid) FROM hypopg_list_indexes",
+        "SELECT hypopg_reset()",
+    ],
+)
+async def test_ordinary_read_only_sql_still_permitted(safe_driver, mock_sql_driver, query):
+    """Representative read-only queries keep working after the allowlist is narrowed"""
     await safe_driver.execute_query(query)
     mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True)

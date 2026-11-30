@@ -21,17 +21,12 @@ from pglast.ast import BooleanTest
 from pglast.ast import BoolExpr
 from pglast.ast import CaseExpr
 from pglast.ast import CaseWhen
-from pglast.ast import ClosePortalStmt
 from pglast.ast import CoalesceExpr
 from pglast.ast import CollateClause
 from pglast.ast import ColumnRef
 from pglast.ast import CommonTableExpr
-from pglast.ast import CreateExtensionStmt
-from pglast.ast import DeallocateStmt
-from pglast.ast import DeclareCursorStmt
 from pglast.ast import DefElem
 from pglast.ast import ExplainStmt
-from pglast.ast import FetchStmt
 from pglast.ast import Float
 from pglast.ast import FromExpr
 from pglast.ast import FuncCall
@@ -42,10 +37,8 @@ from pglast.ast import JoinExpr
 from pglast.ast import MinMaxExpr
 from pglast.ast import NamedArgExpr
 from pglast.ast import Node
-from pglast.ast import NotifyStmt
 from pglast.ast import NullTest
 from pglast.ast import ParamRef
-from pglast.ast import PrepareStmt
 from pglast.ast import RangeFunction
 from pglast.ast import RangeSubselect
 from pglast.ast import RangeTableFunc
@@ -68,7 +61,6 @@ from pglast.ast import TableSampleClause
 from pglast.ast import TargetEntry
 from pglast.ast import TypeCast
 from pglast.ast import TypeName
-from pglast.ast import VacuumStmt
 from pglast.ast import VariableShowStmt
 from pglast.ast import WindowClause
 from pglast.ast import WindowDef
@@ -86,8 +78,7 @@ logger = logging.getLogger(__name__)
 
 
 class SafeSqlDriver(SqlDriver):
-    """A wrapper around any SqlDriver that only allows SELECT, ANALYZE, VACUUM, EXPLAIN SELECT, and
-    SHOW queries.
+    """A wrapper around any SqlDriver that only allows SELECT, EXPLAIN SELECT, and SHOW queries.
 
     Uses pglast to parse and validate SQL statements before execution.
     All other statement types (DDL, DML etc) are rejected.
@@ -99,24 +90,16 @@ class SafeSqlDriver(SqlDriver):
     # Pattern to validate LIKE expressions - must either start with % or end with %, but not both
     LIKE_PATTERN = re.compile(r"^[^%]+%$")
 
+    # Statement types are limited to those a read-only tool call needs. Not listed, among others:
+    # VACUUM/ANALYZE (VACUUM cannot run in a transaction block; ANALYZE inside the rolled-back
+    # read-only transaction still leaves pg_class row estimates and analyze counters changed),
+    # CREATE EXTENSION (always refused in a read-only transaction), and PREPARE, DEALLOCATE,
+    # DECLARE, FETCH and CLOSE (no use within one rolled-back transaction; prepared statements
+    # outlive the rollback as session state).
     ALLOWED_STMT_TYPES: ClassVar[set[type]] = {
         SelectStmt,  # Regular SELECT
         ExplainStmt,  # EXPLAIN SELECT
-        CreateExtensionStmt,  # CREATE EXTENSION
         VariableShowStmt,  # SHOW statements
-        VacuumStmt,  # VACUUM and ANALYZE statements
-        PrepareStmt,  # PREPARE statement (for prepared queries)
-        # ExecuteStmt,  # EXECUTE statement (for prepared queries)
-        DeallocateStmt,  # DEALLOCATE statement (for prepared queries)
-        # CopyStmt,  # COPY TO (for exporting query results - will be validated to ensure COPY FROM is not allowed)
-        # DiscardStmt,  # DISCARD (for discarding client-side caches)
-        DeclareCursorStmt,  # DECLARE CURSOR (for cursor operations)
-        ClosePortalStmt,  # CLOSE (for closing cursors)
-        FetchStmt,  # FETCH (for retrieving cursor results)
-        # CheckPointStmt,  # CHECKPOINT (read-only administrative command)
-        # ListenStmt,  # LISTEN (notification system)
-        # UnlistenStmt,  # UNLISTEN (notification system)
-        # VariableSetStmt,  # SET (for session variables - will be validated)
     }
 
     ALLOWED_FUNCTIONS: ClassVar[set[str]] = {
@@ -166,7 +149,6 @@ class SafeSqlDriver(SqlDriver):
         "random_normal",
         "round",
         "scale",
-        "setseed",
         "sign",
         "sqrt",
         "trim_scale",
@@ -301,6 +283,8 @@ class SafeSqlDriver(SqlDriver):
         "pg_backend_pid",
         "pg_blocking_pids",
         "pg_conf_load_time",
+        # pg_current_logfile reads the fixed file current_logfiles in the data directory and
+        # returns a path; it takes no path argument and is superuser-only by default.
         "pg_current_logfile",
         "pg_jit_available",
         "pg_safe_snapshot_blocking_pids",
@@ -311,7 +295,8 @@ class SafeSqlDriver(SqlDriver):
         "version",
         "unicode_version",
         "icu_unicode_version",
-        # Database object information functions
+        # Database object information functions. The size functions stat the relation's files but
+        # read no file contents.
         "pg_column_size",
         "pg_column_compression",
         "pg_column_toast_chunk_id",
@@ -503,24 +488,24 @@ class SafeSqlDriver(SqlDriver):
         "aclexplode",
         "makeaclitem",
         # System/Configuration Information
-        "pg_tablespace_location",  # Exposes filesystem paths
+        # Reads the tablespace symlink under pg_tblspc and returns its target path; takes no
+        # path argument.
+        "pg_tablespace_location",
         "pg_tablespace_databases",  # Exposes system-wide information
         "pg_settings_get_flags",  # Exposes configuration details
         "pg_options_to_table",  # Exposes internal storage options
         # Transaction/WAL Information
-        "pg_current_xact_id",  # Exposes transaction details
         "pg_current_snapshot",  # Exposes transaction snapshots
         "pg_snapshot_xip",  # Exposes in-progress transactions
         "pg_xact_commit_timestamp",  # Transaction timestamp details
-        # Control Data Functions
+        # Control Data Functions. These read the fixed file global/pg_control and take no path
+        # argument; kept for checkpoint and transaction-id monitoring.
         "pg_control_checkpoint",  # Internal checkpoint state
         "pg_control_system",  # Control file state
         "pg_control_init",  # Cluster initialization state
         "pg_control_recovery",  # Recovery state
-        # WAL Functions
-        "pg_available_wal_summaries",  # WAL summary information
-        "pg_wal_summary_contents",  # WAL contents
-        "pg_get_wal_summarizer_state",  # WAL summarizer state
+        # WAL summarizer state (shared memory only)
+        "pg_get_wal_summarizer_state",
         # Network Information
         "inet_client_addr",  # Client network details
         "inet_client_port",  # Client port information
@@ -536,12 +521,17 @@ class SafeSqlDriver(SqlDriver):
         "pg_postmaster_start_time",  # Shows server start time
         # Recovery Information Functions (safe ones)
         "pg_is_in_recovery",
-        # Hypopg functions
+        # Hypopg functions: a deliberate exception to the function bar. hypopg_create_index
+        # parses an index definition given as text, and these functions change session-local
+        # hypothetical-index state. The index tuning and explain tools need them; pooled
+        # connections are reset with DISCARD ALL and hypopg_reset() between uses.
         "hypopg_create_index",
         "hypopg_reset",
         "hypopg_relation_size",
         "hypopg_list_indexes",
         "hypopg_get_indexdef",
+        # hypopg_hide_index hides a real index from the planner for the rest of the session; no
+        # tool uses it, and whether the pool reset undoes it is unverified (SPEC.md, SAFE-5).
         "hypopg_hide_index",
         "hypopg_unhide_index",
         # XML Functions (read-only)
@@ -691,8 +681,6 @@ class SafeSqlDriver(SqlDriver):
         DefElem,
         # SHOW components
         VariableShowStmt,
-        # VACUUM and ANALYZE components
-        VacuumStmt,
         # Sorting/grouping
         SortBy,
         SortGroupClause,
@@ -743,129 +731,6 @@ class SafeSqlDriver(SqlDriver):
         TargetEntry,
         # Additional expression types
         ScalarArrayOpExpr,  # ARRAY[...] @> or <@ operators
-        NotifyStmt,  # NOTIFY command
-    }
-
-    ALLOWED_EXTENSIONS: ClassVar[set[str]] = {
-        # Core PostgreSQL extensions
-        "hypopg",
-        "pg_stat_statements",
-        "pg_trgm",
-        "btree_gin",
-        "btree_gist",
-        "earthdistance",
-        "cube",
-        "fuzzystrmatch",
-        "intarray",
-        "pgcrypto",
-        "hstore",
-        "ltree",
-        "xml2",
-        "tablefunc",
-        "tsm_system_rows",
-        "tsm_system_time",
-        "unaccent",
-        "uuid-ossp",
-        # Common extensions
-        "adminpack",
-        "amcheck",
-        "bloom",
-        "citext",
-        "dict_int",
-        "dict_xsyn",
-        "file_fdw",
-        "intagg",
-        "isn",
-        "lo",
-        "pg_buffercache",
-        "pg_freespacemap",
-        "pg_prewarm",
-        "pg_visibility",
-        "pgrowlocks",
-        "pgstattuple",
-        "plpgsql",
-        "seg",
-        "spi",
-        "sslinfo",
-        # Foreign data wrappers
-        "postgres_fdw",
-        "dblink",
-        "mysql_fdw",
-        "mongo_fdw",
-        "tds_fdw",
-        "oracle_fdw",
-        # Popular extensions
-        "postgis",
-        "pgrouting",
-        "timescaledb",
-        "pg_partman",
-        "orafce",
-        "pgaudit",
-        "pgtap",
-        "pgsphere",
-        "pg_qualstats",
-        "pg_hint_plan",
-        "auto_explain",
-        "pg_wait_sampling",
-        "plv8",
-        "pg_stat_monitor",
-        "pg_cron",
-        "pglogical",
-        "pgq",
-        "pgpool_adm",
-        "pg_fuzzystrmatch",
-        "pg_bigm",
-        "pgvector",
-        "rum",
-        "zhparser",
-        "ip4r",
-        "chkpass",
-        "tsvector2",
-        "pg_stat_kcache",
-        "wal2json",
-        "pg_repack",
-        # Programming languages
-        "plperl",
-        "plperlu",
-        "plpython3u",
-        "plpython",
-        "pltcl",
-        "pltclu",
-        "pljava",
-        "plrust",
-        # AWS RDS extensions
-        "aws_commons",
-        "aws_s3",
-        # Supabase extensions
-        "h3",
-        "pg_graphql",
-        "pg_net",
-        "pgjwt",
-        "moddatetime",
-        # Additional data types
-        "age",
-        "semver",
-        "rdkit",
-        "vector",
-        # Distributed PostgreSQL
-        "citus",
-        # Other validated extensions
-        "pg_tle",
-        "pg_roaringbitmap",
-        "pg_ivm",
-        "pg_rational",
-        "pg_partman_bgw",
-        "q3c",
-        "pg_track_settings",
-        "pg_variables",
-        "pg_walinspect",
-        "pgmq",
-        "address_standardizer",
-        "address_standardizer_data_us",
-        "postgis_raster",
-        "postgis_sfcgal",
-        "postgis_tiger_geocoder",
-        "postgis_topology",
     }
 
     def __init__(self, sql_driver: SqlDriver, timeout: float | None = None):
@@ -915,11 +780,6 @@ class SafeSqlDriver(SqlDriver):
                 if isinstance(option, DefElem) and option.defname == "analyze":
                     raise ValueError("EXPLAIN ANALYZE is not supported")
 
-        # Reject CREATE EXTENSION statements
-        if isinstance(node, CreateExtensionStmt):
-            if node.extname not in self.ALLOWED_EXTENSIONS:
-                raise ValueError(f"CREATE EXTENSION {node.extname} is not supported")
-
         # Recursively validate all attributes that might be nodes
         for attr_name in node.__slots__:
             # Skip private attributes and methods
@@ -964,15 +824,10 @@ class SafeSqlDriver(SqlDriver):
                     if isinstance(stmt, RawStmt):
                         # Check if the inner statement type is allowed
                         if not isinstance(stmt.stmt, tuple(self.ALLOWED_STMT_TYPES)):
-                            raise ValueError(
-                                "Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received raw statement: "
-                                + str(stmt.stmt)
-                            )
+                            raise ValueError("Only SELECT, EXPLAIN and SHOW statements are allowed. Received raw statement: " + str(stmt.stmt))
                     else:
                         if not isinstance(stmt, tuple(self.ALLOWED_STMT_TYPES)):
-                            raise ValueError(
-                                "Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received: " + str(stmt)
-                            )
+                            raise ValueError("Only SELECT, EXPLAIN and SHOW statements are allowed. Received: " + str(stmt))
                     self._validate_node(stmt)
             except Exception as e:
                 raise ValueError(f"Error validating query: {query}") from e
