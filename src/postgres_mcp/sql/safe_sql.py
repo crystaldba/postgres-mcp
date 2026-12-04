@@ -107,6 +107,14 @@ class _ImplicitCalls:
             return self.field_selections | self.qualified_columns
         return set(self.field_selections)
 
+    def composite_names(self) -> set[str]:
+        # Without a function in FROM, alias.name on a regular table / view / subquery alias can
+        # still invoke a 1-argument function accepting a composite row type or polymorphic type
+        # (anyelement, anynonarray, anycompatible, record, any).
+        if self.has_function_in_from:
+            return set()
+        return self.qualified_columns - self.field_selections
+
 
 class SafeSqlDriver(SqlDriver):
     """A wrapper around any SqlDriver that only allows SELECT, ANALYZE, VACUUM, EXPLAIN SELECT, and
@@ -989,13 +997,8 @@ class SafeSqlDriver(SqlDriver):
             for item in value:
                 self._validate_children(item, calls)
 
-    def _validate(self, query: str) -> set[str]:
-        """Validate query is safe to execute.
-
-        Returns the names that PostgreSQL may call as functions without call syntax and that
-        are not allowed functions; the caller must check them with
-        _reject_implicit_function_calls before executing the query.
-        """
+    def _validate_with_implicit(self, query: str) -> _ImplicitCalls:
+        """Validate query is safe to execute and return collected implicit-call candidates."""
         calls = _ImplicitCalls()
         try:
             # Parse the SQL using pglast
@@ -1027,23 +1030,50 @@ class SafeSqlDriver(SqlDriver):
         except pglast.parser.ParseError as e:
             raise ValueError("Failed to parse SQL statement") from e
 
-        return calls.names()
+        return calls
 
-    async def _reject_implicit_function_calls(self, names: set[str]) -> None:
+    def _validate(self, query: str) -> set[str]:
+        """Validate query is safe to execute.
+
+        Returns the names that PostgreSQL may call as functions without call syntax and that
+        are not allowed functions; the caller must check them with
+        _reject_implicit_function_calls before executing the query.
+        """
+        return self._validate_with_implicit(query).names()
+
+    async def _reject_implicit_function_calls(self, names: set[str], *, composite_only: bool = False) -> None:
         """Reject names from _validate that are functions outside ALLOWED_FUNCTIONS.
 
         A name that pg_proc has in any schema is treated as a call. A name it does not have is a
         real field, an error, or a type-name coercion (the same as an allowed cast). Names are
         compared exactly, as PostgreSQL resolves them. If the lookup fails, the query is rejected.
+
+        When ``composite_only`` is True (qualified columns on regular table/subquery aliases with
+        no function in FROM), only 1-argument functions accepting a composite row type or
+        polymorphic type (anyelement, anynonarray, anycompatible, record, any) are matched, so
+        ordinary columns like ``t.path`` or ``u.name`` are not falsely rejected.
         """
         # pglast truncates identifiers to 63 UTF-8 bytes; a server in another encoding truncates
         # its own bytes, so a truncated non-ASCII name (60-63 bytes) may not match. Fail closed.
         unsure = sorted(n for n in names if not n.isascii() and len(n.encode()) >= 60)
         if unsure:
             raise ValueError(f"Name {', '.join(unsure)} is too long to check against the function catalog; query rejected")
+        if composite_only:
+            probe_sql = (
+                "SELECT DISTINCT proname FROM pg_catalog.pg_proc "
+                "WHERE proname = ANY(%s::name[]) AND pronargs = 1 "
+                "AND proargtypes[0] IN ("
+                "SELECT oid FROM pg_catalog.pg_type "
+                "WHERE typtype = 'c' "
+                "OR oid IN ('anyelement'::regtype, 'anynonarray'::regtype, "
+                "'anycompatible'::regtype, 'record'::regtype, 'any'::regtype)"
+                ")"
+            )
+        else:
+            probe_sql = "SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE proname = ANY(%s::name[])"
         try:
             rows = await self.sql_driver.execute_query(
-                "SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE proname = ANY(%s::name[])",
+                probe_sql,
                 params=[sorted(names)],
                 force_readonly=True,
             )
@@ -1068,7 +1098,9 @@ class SafeSqlDriver(SqlDriver):
         force_readonly: bool = True,  # do not use value passed in
     ) -> Optional[list[SqlDriver.RowResult]]:  # noqa: UP007
         """Execute a query after validating it is safe"""
-        names = self._validate(query)
+        calls = self._validate_with_implicit(query)
+        names = calls.names()
+        composite_names = calls.composite_names()
 
         # NOTE: Always force readonly=True in SafeSqlDriver regardless of what was passed
         if self.timeout:
@@ -1076,6 +1108,8 @@ class SafeSqlDriver(SqlDriver):
                 async with asyncio.timeout(self.timeout):
                     if names:
                         await self._reject_implicit_function_calls(names)
+                    if composite_names:
+                        await self._reject_implicit_function_calls(composite_names, composite_only=True)
                     return await self.sql_driver.execute_query(
                         f"/* crystaldba */ {query}",
                         params=params,
@@ -1093,6 +1127,8 @@ class SafeSqlDriver(SqlDriver):
         else:
             if names:
                 await self._reject_implicit_function_calls(names)
+            if composite_names:
+                await self._reject_implicit_function_calls(composite_names, composite_only=True)
             return await self.sql_driver.execute_query(
                 f"/* crystaldba */ {query}",
                 params=params,

@@ -41,6 +41,11 @@ CATALOG_FUNCTIONS = {
     "pg_options_to_table",
 }
 
+# Stand-in for 1-arg composite/polymorphic functions in pg_proc (e.g. f(users) or f(anyelement)).
+COMPOSITE_ARG_FUNCTIONS = {
+    "custom_row_fn",
+}
+
 PROBE_PREFIX = "SELECT DISTINCT proname FROM pg_catalog.pg_proc"
 
 
@@ -48,9 +53,19 @@ def _is_probe(query: str) -> bool:
     return query.startswith(PROBE_PREFIX)
 
 
+def _is_composite_probe(query: str) -> bool:
+    return _is_probe(query) and "proargtypes[0]" in query
+
+
 def _driver(probe):
     async def execute_query(query, params=None, force_readonly=False):
         if _is_probe(query):
+            if _is_composite_probe(query):
+                return [
+                    SqlDriver.RowResult(cells={"proname": name})
+                    for name in (params or [[]])[0]
+                    if name in COMPOSITE_ARG_FUNCTIONS
+                ]
             return await probe((params or [[]])[0])
         return []
 
@@ -168,7 +183,6 @@ async def test_ordinary_field_and_column_references_still_run(mock_sql_driver, q
         "SELECT (x).lower FROM t",
         "SELECT (arr)[1] FROM t",
         "SELECT (x).* FROM t",
-        "SELECT t.path FROM t",
         "SELECT f.* FROM generate_series(1, 2) f",
     ],
 )
@@ -176,6 +190,22 @@ async def test_allowed_or_nameless_reference_needs_no_probe(mock_sql_driver, que
     driver = SafeSqlDriver(mock_sql_driver)
     await driver.execute_query(query)
     mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT u.custom_row_fn FROM users u",
+        "SELECT public.users.custom_row_fn FROM users",
+        "SELECT s.custom_row_fn FROM (SELECT id FROM users) s",
+    ],
+)
+async def test_composite_arg_implicit_call_on_table_alias_is_rejected(mock_sql_driver, query):
+    driver = SafeSqlDriver(mock_sql_driver)
+    with pytest.raises(ValueError, match="Function custom_row_fn is not allowed"):
+        await driver.execute_query(query)
+    assert _executed_user_queries(mock_sql_driver) == []
 
 
 @pytest.mark.asyncio
