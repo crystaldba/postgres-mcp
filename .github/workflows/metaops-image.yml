@@ -1,0 +1,185 @@
+# MetaOps fork: build the image we deploy to the auctions (sandbox.metaops) cluster and
+# push it to ghcr.io/metaops-solutions/postgres-mcp.
+#
+# Kept in its own file, and building Dockerfile.metaops, so syncing the fork from
+# upstream (crystaldba/postgres-mcp) never conflicts with it. Upstream's own CI
+# (build.yml: lint, pyright, integration tests on several Postgres versions) also runs
+# in this fork on PRs and pushes to main.
+#
+# Tags pushed on push to main / manual run: sha-<7 char sha>, main.
+# Pull requests build the image (amd64) and run the smoke test, but push nothing.
+#
+# The Flux deployment pins an immutable sha-<...>@digest; bump it in
+# auctions-k8s-flux-config/apps/base/housedb-mcp/deployment.yaml to roll out.
+name: MetaOps image
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metaops-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install (locked)
+        run: uv sync --frozen
+
+      - name: Unit tests
+        # Unit tests only; the Docker-backed integration suite runs in upstream's build.yml.
+        run: uv run --frozen pytest tests/unit -q
+
+      - name: Audit runtime dependencies
+        # Known-vulnerability check of exactly what the image installs (no dev group).
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt
+          uvx pip-audit --strict --disable-pip --no-deps -r /tmp/requirements.txt
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,format=short,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.metaops
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: postgres-mcp:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test (streamable HTTP, unrestricted, read-only role)
+        # Mirrors the deployment: unrestricted mode against a role that has only SELECT +
+        # TEMPORARY. Checks PostGIS calls and temp tables work, a permanent write is refused
+        # by Postgres, and an unknown Host header is rejected by the server.
+        run: |
+          set -euo pipefail
+          docker network create smoke
+          docker run -d --name pg --network smoke -e POSTGRES_PASSWORD=admin \
+            postgis/postgis:16-3.5
+          for i in $(seq 1 60); do
+            docker exec pg pg_isready -U postgres -q && \
+              docker exec pg psql -U postgres -tAc 'select 1' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec pg psql -U postgres -v ON_ERROR_STOP=1 -c "
+            CREATE EXTENSION IF NOT EXISTS postgis;
+            CREATE TABLE public.places(id int, geom geometry(Point, 4326));
+            INSERT INTO public.places VALUES (1, ST_SetSRID(ST_MakePoint(-0.12, 51.5), 4326));
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            CREATE ROLE ro LOGIN PASSWORD 'ro';
+            GRANT CONNECT, TEMPORARY ON DATABASE postgres TO ro;
+            GRANT USAGE ON SCHEMA public TO ro;
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO ro;"
+
+          docker run -d --name mcp --network smoke --read-only -p 8000:8000 \
+            -e DATABASE_URI=postgresql://ro:ro@pg:5432/postgres \
+            postgres-mcp:smoke \
+            --access-mode=unrestricted --transport=streamable-http \
+            --streamable-http-host=0.0.0.0 --streamable-http-port=8000 \
+            --allowed-hosts=mcp.example.test
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: mcp.example.test' -X POST localhost:8000/mcp || true)
+            [ "$code" != "000" ] && break; sleep 1
+          done
+
+          ct='Content-Type: application/json'; ac='Accept: application/json, text/event-stream'
+          host='Host: mcp.example.test'
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+
+          # Unknown Host header -> 421 (DNS-rebinding / host check).
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' -H "$ct" -H "$ac" -d "$init" localhost:8000/mcp)
+          [ "$code" = "421" ] || { echo "expected 421 for unknown Host, got $code"; docker logs mcp; exit 1; }
+
+          curl -fsS -D /tmp/h.txt -o /dev/null -H "$host" -H "$ct" -H "$ac" -d "$init" localhost:8000/mcp
+          sid=$(grep -i '^mcp-session-id' /tmp/h.txt | tr -d '\r' | awk '{print $2}')
+          test -n "$sid" || { echo "no session id"; docker logs mcp; exit 1; }
+          hdr=(-H "$host" -H "$ct" -H "$ac" -H "mcp-session-id: $sid" -H 'mcp-protocol-version: 2025-06-18')
+          curl -fsS -o /dev/null "${hdr[@]}" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' localhost:8000/mcp
+
+          call() {  # call <id> <sql>
+            python3 -c 'import json,sys; print(json.dumps({"jsonrpc":"2.0","id":int(sys.argv[1]),"method":"tools/call","params":{"name":"execute_sql","arguments":{"sql":sys.argv[2]}}}))' "$1" "$2" \
+              | curl -fsS "${hdr[@]}" -d @- localhost:8000/mcp
+          }
+
+          out=$(call 2 "SELECT ST_AsText(geom) AS wkt FROM public.places")
+          echo "$out" | grep -q 'POINT(-0.12 51.5)' || { echo "PostGIS query failed: $out"; exit 1; }
+
+          out=$(call 3 "CREATE TEMP TABLE scratch AS SELECT id FROM public.places")
+          echo "$out" | grep -qi 'error' && { echo "temp table refused: $out"; exit 1; }
+
+          out=$(call 4 "CREATE TABLE public.evil(x int)")
+          echo "$out" | grep -qi 'permission denied' || { echo "permanent CREATE was not refused: $out"; exit 1; }
+
+          out=$(call 5 "UPDATE public.places SET id = 2")
+          echo "$out" | grep -qi 'permission denied' || { echo "UPDATE was not refused: $out"; exit 1; }
+
+          docker rm -f mcp pg
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.metaops
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: mode=max
+          sbom: true
