@@ -28,7 +28,6 @@ from .database_health import DatabaseHealthTool
 from .database_health import HealthType
 from .explain import ExplainPlanTool
 from .index.index_opt_base import MAX_NUM_INDEX_TUNING_QUERIES
-from .index.llm_opt import LLMOptimizerTool
 from .index.presentation import TextPresentation
 from .network_exposure import exposure_warning
 from .sql import DbConnPool
@@ -443,15 +442,13 @@ async def execute_sql(
 @validate_call
 async def analyze_workload_indexes(
     max_index_size_mb: int = Field(description="Max index size in MB", default=10000),
-    method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
+    method: Literal["dta"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
     """Analyze frequently executed queries in the database and recommend optimal indexes."""
     try:
         sql_driver = await get_sql_driver()
-        if method == "dta":
-            index_tuning = DatabaseTuningAdvisor(sql_driver)
-        else:
-            index_tuning = LLMOptimizerTool(sql_driver)
+        # MetaOps fork: the "llm" method (OpenAI, sends query text and plans off-cluster) is removed.
+        index_tuning = DatabaseTuningAdvisor(sql_driver)
         dta_tool = TextPresentation(sql_driver, index_tuning)
         result = await dta_tool.analyze_workload(max_index_size_mb=max_index_size_mb)
         return format_text_response(result)
@@ -471,7 +468,7 @@ async def analyze_workload_indexes(
 async def analyze_query_indexes(
     queries: list[str] = Field(description="List of Query strings to analyze"),
     max_index_size_mb: int = Field(description="Max index size in MB", default=10000),
-    method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
+    method: Literal["dta"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
     """Analyze a list of SQL queries and recommend optimal indexes."""
     if len(queries) == 0:
@@ -481,10 +478,8 @@ async def analyze_query_indexes(
 
     try:
         sql_driver = await get_sql_driver()
-        if method == "dta":
-            index_tuning = DatabaseTuningAdvisor(sql_driver)
-        else:
-            index_tuning = LLMOptimizerTool(sql_driver)
+        # MetaOps fork: the "llm" method (OpenAI, sends query text and plans off-cluster) is removed.
+        index_tuning = DatabaseTuningAdvisor(sql_driver)
         dta_tool = TextPresentation(sql_driver, index_tuning)
         result = await dta_tool.analyze_queries(queries=queries, max_index_size_mb=max_index_size_mb)
         return format_text_response(result)
