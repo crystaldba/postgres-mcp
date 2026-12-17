@@ -1065,8 +1065,9 @@ class SafeSqlDriver(SqlDriver):
                 "AND proargtypes[0] IN ("
                 "SELECT oid FROM pg_catalog.pg_type "
                 "WHERE typtype = 'c' "
-                "OR oid IN ('anyelement'::regtype, 'anynonarray'::regtype, "
-                "'anycompatible'::regtype, 'record'::regtype, 'any'::regtype)"
+                "OR (typnamespace = 'pg_catalog'::regnamespace "
+                "AND typname IN ('anyelement', 'anynonarray', 'anycompatible', "
+                "'anycompatiblenonarray', 'record', 'any'))"
                 ")"
             )
         else:

@@ -61,11 +61,7 @@ def _driver(probe):
     async def execute_query(query, params=None, force_readonly=False):
         if _is_probe(query):
             if _is_composite_probe(query):
-                return [
-                    SqlDriver.RowResult(cells={"proname": name})
-                    for name in (params or [[]])[0]
-                    if name in COMPOSITE_ARG_FUNCTIONS
-                ]
+                return [SqlDriver.RowResult(cells={"proname": name}) for name in (params or [[]])[0] if name in COMPOSITE_ARG_FUNCTIONS]
             return await probe((params or [[]])[0])
         return []
 
@@ -269,6 +265,7 @@ async def _check_against_server(connection_string: str) -> None:
         rejects = [
             ("SELECT ('/etc/hostname'::text).pg_read_file", "pg_read_file"),
             ("SELECT ('SELECT to_tsvector(pg_read_file(''/etc/hostname''))'::text).ts_stat", "ts_stat"),
+            ("SELECT c.hash_record FROM pg_catalog.pg_class c LIMIT 1", "hash_record"),
         ] + [(q, f) for q, f in FUNCTION_ALIAS_REJECTS if "pg_read_file" in q or "ts_stat" in q]
         for query, function in rejects:
             with pytest.raises(ValueError, match=f"Function {function} is not allowed"):
