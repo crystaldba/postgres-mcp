@@ -1,5 +1,6 @@
 """SQL driver adapter for PostgreSQL connections."""
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -11,7 +12,10 @@ from urllib.parse import urlparse
 from urllib.parse import urlunparse
 
 from psycopg import sql
+from psycopg.adapt import Loader
+from psycopg.pq import ExecStatus
 from psycopg.rows import dict_row
+from psycopg.types.json import set_json_loads
 from psycopg_pool import AsyncConnectionPool
 from typing_extensions import LiteralString
 
@@ -74,8 +78,46 @@ async def _force_standard_conforming_strings(conn: Any) -> None:
 # database encoding and can also be set per database, per role or in the connection string, so
 # every pooled connection has it forced to UTF8 (which encodes every non-ASCII character as
 # non-ASCII bytes), and restricted-mode execution refuses a connection that does not report it.
+#
+# A SQL_ASCII database is the exception. The server does not know its encoding and never converts,
+# but with a UTF8 client it rejects any stored text that is not valid UTF-8, so one legacy byte
+# would fail the whole query. Its sessions use client_encoding SQL_ASCII instead, which passes bytes
+# through unchanged. Queries are sent as UTF-8 bytes (see _execute_with_connection), so the server
+# still reads exactly the characters the validator saw, and results are decoded leniently.
 CLIENT_ENCODING = "client_encoding"
+SERVER_ENCODING = "server_encoding"
 _SET_CLIENT_ENCODING = "SET client_encoding = 'UTF8'"
+_SET_CLIENT_ENCODING_SQL_ASCII = "SET client_encoding = 'SQL_ASCII'"
+_TEXT_TYPES = ("text", "varchar", "bpchar", "name", '"char"')
+
+
+def _decode_sql_ascii(data: Any) -> str:
+    """Decode text of unknown encoding: UTF-8, with bytes that are not valid UTF-8 shown as \\xNN."""
+    return bytes(data).decode("utf-8", errors="backslashreplace")
+
+
+class _SqlAsciiTextLoader(Loader):
+    """Load text from a SQL_ASCII session as str. psycopg's own loader returns bytes."""
+
+    def load(self, data: Any) -> str:
+        return _decode_sql_ascii(data)
+
+
+def _load_sql_ascii_json(data: str | bytes) -> Any:
+    # A backslash escape would be invalid inside a JSON string, so use U+FFFD here.
+    return json.loads(data if isinstance(data, str) else data.decode("utf-8", errors="replace"))
+
+
+def _sql_ascii_dict_row(cursor: Any) -> Any:
+    """dict_row for a SQL_ASCII session, where psycopg would decode column names as strict ASCII."""
+    result = cursor.pgresult
+    names = [_decode_sql_ascii(result.fname(i) or b"") for i in range(result.nfields)] if result else []
+    return lambda values: dict(zip(names, values))
+
+
+def is_sql_ascii_session(conn: Any) -> bool:
+    """Return True if both the database and the client encoding are SQL_ASCII, so nothing is converted."""
+    return conn.info.parameter_status(SERVER_ENCODING) == "SQL_ASCII" and conn.info.parameter_status(CLIENT_ENCODING) == "SQL_ASCII"
 
 
 def reports_utf8_client_encoding(conn: Any) -> bool:
@@ -87,14 +129,24 @@ def reports_utf8_client_encoding(conn: Any) -> bool:
     return conn.info.parameter_status(CLIENT_ENCODING) == "UTF8" and conn.info.encoding == "utf-8"
 
 
-async def _force_utf8_client_encoding(conn: Any) -> None:
-    """Set client_encoding to UTF8 for the session and check that the connection reports it.
+def has_safe_client_encoding(conn: Any) -> bool:
+    """Return True if the server reads a query as the same characters the validator saw."""
+    return reports_utf8_client_encoding(conn) or is_sql_ascii_session(conn)
+
+
+async def _force_client_encoding(conn: Any) -> None:
+    """Set client_encoding to UTF8 (SQL_ASCII for a SQL_ASCII database) and check that it is reported.
 
     Must be called with autocommit enabled so the setting is not tied to a transaction that could
     be rolled back.
     """
-    await conn.execute(_SET_CLIENT_ENCODING)
-    if not reports_utf8_client_encoding(conn):
+    if conn.info.parameter_status(SERVER_ENCODING) == "SQL_ASCII":
+        await conn.execute(_SET_CLIENT_ENCODING_SQL_ASCII)
+        applied = is_sql_ascii_session(conn)
+    else:
+        await conn.execute(_SET_CLIENT_ENCODING)
+        applied = reports_utf8_client_encoding(conn)
+    if not applied:
         value = conn.info.parameter_status(CLIENT_ENCODING)
         raise RuntimeError(f"client_encoding is {value!r} after SET; the connection cannot be used")
 
@@ -115,9 +167,14 @@ async def configure_pooled_connection(conn: Any) -> None:
         await conn.set_autocommit(True)
         try:
             await _force_standard_conforming_strings(conn)
-            await _force_utf8_client_encoding(conn)
+            await _force_client_encoding(conn)
         finally:
             await conn.set_autocommit(previous_autocommit)
+        if is_sql_ascii_session(conn):
+            for name in _TEXT_TYPES:
+                conn.adapters.register_loader(name, _SqlAsciiTextLoader)
+            conn.adapters.register_loader(0, _SqlAsciiTextLoader)  # types psycopg does not know, such as enums
+            set_json_loads(_load_sql_ascii_json, conn)
     except BaseException:
         await conn.close()
         raise
@@ -136,7 +193,7 @@ async def reset_pooled_connection(conn: Any) -> None:
     try:
         await conn.execute("DISCARD ALL")
         await _force_standard_conforming_strings(conn)
-        await _force_utf8_client_encoding(conn)
+        await _force_client_encoding(conn)
         result = await conn.execute(_HYPOPG_SCHEMA_QUERY)
         row = await result.fetchone()
         if row:
@@ -356,34 +413,43 @@ class SqlDriver:
     async def _execute_with_connection(self, connection, query, params, force_readonly) -> Optional[List[RowResult]]:
         """Execute query with the given connection."""
         transaction_started = False
-        if force_readonly and not (reports_standard_conforming_strings(connection) and reports_utf8_client_encoding(connection)):
+        if force_readonly and not (reports_standard_conforming_strings(connection) and has_safe_client_encoding(connection)):
             # force_readonly is how SafeSqlDriver (restricted mode) executes validated SQL. Its
             # validation is only meaningful if the server reads the same characters as pglast and
-            # tokenizes them the same way, which requires client_encoding UTF8 and
-            # standard_conforming_strings = on. Fail closed otherwise.
+            # tokenizes them the same way, which requires client_encoding UTF8 (or a
+            # SQL_ASCII session) and standard_conforming_strings = on. Fail closed otherwise.
             scs = connection.info.parameter_status(STANDARD_CONFORMING_STRINGS)
             encoding = connection.info.parameter_status(CLIENT_ENCODING)
             raise ValueError(
                 f"Refusing to run a read-only query: the connection reports standard_conforming_strings={scs!r} "
                 f"and client_encoding={encoding!r}, but restricted mode requires 'on' and 'UTF8'."
             )
+        # With SQL_ASCII psycopg would encode the text as strict ASCII; send UTF-8 bytes instead.
+        sql_ascii = is_sql_ascii_session(connection)
+        statement = query.encode("utf-8") if sql_ascii and isinstance(query, str) else query
         try:
-            async with connection.cursor(row_factory=dict_row) as cursor:
+            async with connection.cursor(row_factory=_sql_ascii_dict_row if sql_ascii else dict_row) as cursor:
                 # Start read-only transaction
                 if force_readonly:
                     await cursor.execute("BEGIN TRANSACTION READ ONLY")
                     transaction_started = True
 
                 if params:
-                    await cursor.execute(query, params)
+                    await cursor.execute(statement, params)
                 else:
-                    await cursor.execute(query)
+                    await cursor.execute(statement)
 
                 # For multiple statements, move to the last statement's results
                 while cursor.nextset():
                     pass
 
-                if cursor.description is None:  # No results (like DDL statements)
+                # cursor.description would decode the column names as strict ASCII in a SQL_ASCII session
+                if sql_ascii:
+                    has_rows = cursor.pgresult is not None and cursor.pgresult.status == ExecStatus.TUPLES_OK
+                else:
+                    has_rows = cursor.description is not None
+
+                if not has_rows:  # No results (like DDL statements)
                     if not force_readonly:
                         await cursor.execute("COMMIT")
                     elif transaction_started:

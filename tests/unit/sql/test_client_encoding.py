@@ -5,7 +5,8 @@ the connection's client encoding. With EUC_JP, SJIS or SHIFT_JIS_2004, Python's 
 U+00A5 (yen sign) as a backslash byte and U+203E (overline) as a tilde byte, so the server would
 read characters the validator never saw. The product therefore forces client_encoding to UTF8 for
 every pooled connection (when it is opened and after every DISCARD ALL reset), and
-restricted-mode execution refuses a connection that does not report it.
+restricted-mode execution refuses a connection that does not report it. SQL_ASCII databases are the
+exception: they convert nothing, so their sessions stay SQL_ASCII and queries are sent as UTF-8 bytes.
 """
 
 import logging
@@ -114,6 +115,24 @@ async def test_reset_fails_when_utf8_not_reported():
         await reset_pooled_connection(conn)
 
     conn.set_autocommit.assert_awaited_with(False)
+
+
+@pytest.mark.asyncio
+async def test_configure_keeps_sql_ascii_only_for_sql_ascii_database():
+    for server_encoding, accepted in (("SQL_ASCII", True), ("EUC_JP", False)):
+        conn, calls = _mock_connection("SQL_ASCII", "ascii")
+        conn.info.parameter_status.side_effect = {
+            "standard_conforming_strings": "on",
+            "client_encoding": "SQL_ASCII",
+            "server_encoding": server_encoding,
+        }.get
+        if accepted:
+            await configure_pooled_connection(conn)
+            assert calls[-1] == "SET client_encoding = 'SQL_ASCII'"
+        else:
+            with pytest.raises(RuntimeError, match="client_encoding"):
+                await configure_pooled_connection(conn)
+            assert calls[-1] == SET_UTF8
 
 
 # --- fail-closed check for read-only (restricted mode) execution ------------------------------
@@ -257,6 +276,41 @@ async def _check_case(url: str, expected_default: str) -> None:
         await db_pool.close()
 
 
+async def _check_sql_ascii_legacy_bytes(url: str) -> None:
+    """Text that is not valid UTF-8 is readable in both modes, and the server reads what the validator read."""
+    async with await psycopg.AsyncConnection.connect(url, autocommit=True, client_encoding="SQL_ASCII") as raw:
+        await raw.execute(b"DROP TABLE IF EXISTS legacy")
+        await raw.execute(b"DROP TYPE IF EXISTS mood")
+        await raw.execute(b"CREATE TYPE mood AS ENUM ('ok')")
+        await raw.execute('CREATE TABLE legacy (id int, "名" text, tags text[], doc jsonb, m mood)'.encode())
+        await raw.execute(b"INSERT INTO legacy VALUES (1, 'caf\xe9', ARRAY['caf\xe9'], '{\"k\": \"caf\xe9\"}', 'ok'), (2, 'plain', '{}', '{}', NULL)")
+
+    db_pool = DbConnPool(url)
+    try:
+        base = SqlDriver(conn=db_pool)
+        for driver in (base, SafeSqlDriver(sql_driver=base)):
+            for _ in range(3):  # reused connections go through the reset callback
+                rows = await driver.execute_query("SELECT * FROM legacy ORDER BY id")
+                assert rows is not None
+                assert rows[0].cells == {"id": 1, "名": "caf\\xe9", "tags": ["caf\\xe9"], "doc": {"k": "caf\ufffd"}, "m": "ok"}
+                assert rows[1].cells["名"] == "plain"
+            rows = await SafeSqlDriver.execute_param_query(driver, "SELECT {} AS v", ["日本"])
+            assert rows is not None
+            assert rows[0].cells == {"v": "日本"}
+            rows = await driver.execute_query(YEN_PAYLOAD)
+            assert rows is not None
+            assert rows[0].cells == {"a": "¥"}
+            with pytest.raises(psycopg.Error):
+                await driver.execute_query(OVERLINE_PAYLOAD)
+        assert await base.execute_query("CREATE TEMP TABLE no_rows (a int)") is None
+        rows = await base.execute_query("SELECT %s::text AS v", ["日本"])  # server-side parameters
+        assert rows is not None
+        assert rows[0].cells == {"v": "日本"}
+        assert await _marker_count(url) == 0
+    finally:
+        await db_pool.close()
+
+
 async def _check_pooled_connections_force_utf8(admin_url: str) -> None:
     suffix = os.urandom(4).hex()
     created: list[str] = []
@@ -286,6 +340,9 @@ async def _check_pooled_connections_force_utf8(admin_url: str) -> None:
             assert rows[0].cells == {"word": "日本語"}
         finally:
             await db_pool.close()
+        await _check_sql_ascii_legacy_bytes(ascii_url)
+        # A client encoding given by the operator is replaced here too.
+        await _check_sql_ascii_legacy_bytes(make_conninfo(ascii_url, client_encoding="SJIS"))
     finally:
         try:
             for dbname in created:
