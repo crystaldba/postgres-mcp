@@ -192,12 +192,14 @@ async def test_statements_from_other_databases_are_excluded(local_sql_driver, te
     connection_string, version = test_postgres_connection_string
     other_db = "top_queries_other_db"
 
+    # The driver's pool retries while the new container is still starting, so use it before opening direct connections
+    await local_sql_driver.execute_query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+
     async with await psycopg.AsyncConnection.connect(connection_string, autocommit=True) as conn:
         await conn.execute(f"DROP DATABASE IF EXISTS {other_db}")
         await conn.execute(f"CREATE DATABASE {other_db}")
 
     try:
-        await local_sql_driver.execute_query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
         await local_sql_driver.execute_query("SELECT pg_stat_statements_reset()")
 
         async with await psycopg.AsyncConnection.connect(make_conninfo(connection_string, dbname=other_db), autocommit=True) as conn:
@@ -223,5 +225,5 @@ async def test_statements_from_other_databases_are_excluded(local_sql_driver, te
             assert "from_other_database" not in queries
     finally:
         async with await psycopg.AsyncConnection.connect(connection_string, autocommit=True) as conn:
-            await conn.execute(f"DROP DATABASE IF EXISTS {other_db} WITH (FORCE)")
+            await conn.execute(f"DROP DATABASE IF EXISTS {other_db}")
         await cleanup_test_data(local_sql_driver)
