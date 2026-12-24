@@ -153,7 +153,9 @@ class LLMOptimizerTool(IndexTuningBase):
                 remaining_attempts_prompt = ""
 
             response = client.chat.completions.create(
-                model="gpt-4o",
+                model="gpt-6-luna",
+                # Function calling (instructor tool mode) on Chat Completions needs effort "none".
+                reasoning_effort="none",
                 response_model=IndexingAlternative,
                 temperature=1.2,
                 messages=[
