@@ -408,7 +408,7 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `IF-3` | The stdio server does not exit when the client closes the stream; Docker containers accumulate. | #194, #175 |
 | `DIST-1` | The latest release (0.3.0) predates Streamable HTTP and several security fixes. | #162, #141, #174 |
 | `DIST-2` | The Docker entrypoint sets a public bind address for SSE but not for Streamable HTTP. | #142 |
-| `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies; `main` fails on Python 3.14. | #237, #204 |
+| `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies. CI runs one Python version. | #237, #204 |
 | `TOP-2` | `get_top_queries` and `analyze_workload_indexes` do not filter by database. | #210 |
 | `IDX-4` | Candidate generation can take hours on queries with long select lists. The time budget is checked only between search rounds, and candidate generation is not covered by it. † | #239 |
 | `IDX-3` | Recommended `CREATE INDEX` statements use unquoted, unqualified names, so they fail for mixed-case tables. † | |
@@ -417,7 +417,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `HLTH-2` | The bloat check reports no bloated indexes when none met the 100 MB minimum size. | #211 |
 | `HLTH-4` | Quoted object names are mishandled in health checks. | #109 |
 | `COMPAT-1` | The tests run Postgres 12, 15 and 16. Versions 17, 18 and 19 are not tested. CI runs one Python version. | #204, #205 |
-| `SUP-1` | GitHub reports a large backlog of dependency alerts on the default branch, some critical. None has been triaged. | |
 | `SUP-2` | CI installs without requiring the lock file to be current. † | |
 | `SUP-3` | The release recipe in the `justfile` builds the Python package locally. The Docker workflow can be started by hand from any branch with any version string, and always moves the `latest` tag. | |
 | `IF-5` | Inside the Docker image the entrypoint binds SSE to all interfaces without being asked. The README now tells operators to publish the port on loopback only. | |
