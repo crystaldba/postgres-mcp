@@ -418,7 +418,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `HLTH-4` | Quoted object names are mishandled in health checks. | #109 |
 | `COMPAT-1` | The tests run Postgres 12, 15 and 16. Versions 17, 18 and 19 are not tested. CI runs one Python version. | #204, #205 |
 | `SUP-2` | CI installs without requiring the lock file to be current. † | |
-| `SUP-3` | The release recipe in the `justfile` builds the Python package locally, and publishing it to PyPI is a manual step. | |
 | `IF-5` | Inside the Docker image the entrypoint binds SSE to all interfaces without being asked. The README now tells operators to publish the port on loopback only. | |
 | `ARCH-1` | `server.py` contains the schema discovery queries and logic. | |
 | `QA-7` | Database tests are skipped, not failed, when Docker or an image is unavailable, so the suite can pass without running them. | |

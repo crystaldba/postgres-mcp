@@ -112,7 +112,9 @@ workflow, or `uv run pytest` locally), and fix whatever the new HypoPG changed.
 
 `.github/workflows/build.yml`: PRs and pushes to `main` run Postgres 15 and 19 without DTA. Tags,
 the manual "Run workflow" button and a daily schedule run all six versions with DTA. The daily run
-skips if that exact commit already passed a full run. Branch protection should require the single
+skips if that exact commit already passed a full run. A version tag push also publishes the package to
+PyPI after all checks pass, through Trusted Publishing and the `pypi` environment. PyPI matches on
+those names, so don't rename the workflow file or the environment. Branch protection should require the single
 `postgres-mcp-ci` check.
 
 ## Commits
