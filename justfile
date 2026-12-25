@@ -22,9 +22,10 @@ release-help:
   @echo "     just prerelease 0.0.0 1 notes.md    (version 0.0.0rc1 in pyproject.toml)"
   @echo "   The last argument is a notes file, or the text itself."
   @echo "   The tag push publishes the Docker image; only a final version moves 'latest'."
-  @echo "4. Publish to PyPI with the 'uv publish' command that the recipe prints"
+  @echo "   It also runs full CI, then publishes to PyPI and attaches the files to the release."
+  @echo "4. Approve the 'pypi' deployment on the CI run, if GitHub asks for a review"
 
-# Build, tag and create the GitHub release. Stops at the first failure; safe to run again.
+# Tag and create the GitHub release; CI builds and publishes the package. Stops at the first failure; safe to run again.
 release version $note:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -43,18 +44,14 @@ release version $note:
     [[ "$(git rev-parse "$tag^{commit}")" == "$head" ]] || fail "tag $tag already exists on another commit"
   fi
 
-  uv build
-  files=("dist/postgres_mcp-$version-py3-none-any.whl" "dist/postgres_mcp-$version.tar.gz")
-  for f in "${files[@]}"; do [[ -f "$f" ]] || fail "$f was not built"; done
-
   git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "Release $tag"
   git push origin "refs/tags/$tag"
 
   args=(--verify-tag --title "PostgreSQL MCP $tag")
   if [[ -f "$note" ]]; then args+=(--notes-file "$note"); else args+=(--notes "$note"); fi
   if [[ "$version" == *rc* ]]; then args+=(--prerelease); fi
-  gh release create "$tag" "${args[@]}" "${files[@]}"
-  echo "Now publish to PyPI: uv publish ${files[*]}"
+  gh release create "$tag" "${args[@]}"
+  echo "CI publishes to PyPI once the full run on $tag passes: https://github.com/crystaldba/postgres-mcp/actions/workflows/build.yml"
 
 prerelease version rc $note:
   @just release "{{version}}rc{{rc}}" "$note"
