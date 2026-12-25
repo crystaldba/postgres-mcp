@@ -216,6 +216,8 @@ The Postgres MCP Pro Docker image will automatically remap the hostname `localho
 
 ##### Connection URI
 
+> **Security note:** Avoid committing plaintext `DATABASE_URI` credentials in shared MCP config files. For production or reproducible setups, pin explicit package versions or Docker image tags/digests (instead of unpinned `uvx` or `crystaldba/postgres-mcp`). For read-only defaults and least-privilege role guidance, see [Access Mode](#access-mode) and [Security](#security).
+
 Replace `postgresql://...` with your [Postgres database connection URI](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS).
 
 
@@ -718,6 +720,7 @@ Contributors and AI agents should read the [product specification](SPEC.md) firs
    ```bash
    curl -sSL https://astral.sh/uv/install.sh | sh
    ```
+*(Inspect the script before running it, or install via a package manager using the [uv installation instructions](https://docs.astral.sh/uv/getting-started/installation/).)*
 
 2. **Clone the repository**:
 
