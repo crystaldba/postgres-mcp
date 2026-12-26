@@ -409,7 +409,6 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `DIST-1` | The latest release (0.3.0) predates Streamable HTTP and several security fixes. | #162, #141, #174 |
 | `DIST-2` | The Docker entrypoint sets a public bind address for SSE but not for Streamable HTTP. | #142 |
 | `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies. CI runs one Python version. | #237, #204 |
-| `TOP-2` | `get_top_queries` and `analyze_workload_indexes` do not filter by database. | #210 |
 | `IDX-4` | Candidate generation can take hours on queries with long select lists. The time budget is checked only between search rounds, and candidate generation is not covered by it. † | #239 |
 | `IDX-3` | Recommended `CREATE INDEX` statements use unquoted, unqualified names, so they fail for mixed-case tables. † | |
 | `IDX-2` | The statistics check looks only at manual `ANALYZE`, so a database analyzed only by autovacuum is refused. `analyze_workload_indexes` does not check for `pg_stat_statements`. † | |

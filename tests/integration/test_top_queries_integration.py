@@ -1,9 +1,13 @@
 import logging
 
+import psycopg
 import pytest
 import pytest_asyncio
+from psycopg.conninfo import make_conninfo
 from utils import skip_or_fail
 
+from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
+from postgres_mcp.sql import SafeSqlDriver
 from postgres_mcp.sql import SqlDriver
 from postgres_mcp.top_queries import PG_STAT_STATEMENTS
 from postgres_mcp.top_queries import TopQueriesCalc
@@ -180,3 +184,46 @@ async def test_extension_not_available(local_sql_driver):
         # Check that we get installation instructions
         assert "not currently installed" in result
         assert "CREATE EXTENSION" in result
+
+
+@pytest.mark.asyncio
+async def test_statements_from_other_databases_are_excluded(local_sql_driver, test_postgres_connection_string):
+    """pg_stat_statements is instance-wide; only the connected database's statements should be reported."""
+    connection_string, version = test_postgres_connection_string
+    other_db = "top_queries_other_db"
+
+    # The driver's pool retries while the new container is still starting, so use it before opening direct connections
+    await local_sql_driver.execute_query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+
+    async with await psycopg.AsyncConnection.connect(connection_string, autocommit=True) as conn:
+        await conn.execute(f"DROP DATABASE IF EXISTS {other_db}")
+        await conn.execute(f"CREATE DATABASE {other_db}")
+
+    try:
+        await local_sql_driver.execute_query("SELECT pg_stat_statements_reset()")
+
+        async with await psycopg.AsyncConnection.connect(make_conninfo(connection_string, dbname=other_db), autocommit=True) as conn:
+            await conn.execute("SELECT pg_sleep(0.2) AS from_other_database")
+        await local_sql_driver.execute_query("SELECT pg_sleep(0.05) AS from_connected_database")
+
+        # Restricted mode validates the tool's own SQL too, so check both drivers
+        for driver in (local_sql_driver, SafeSqlDriver(local_sql_driver)):
+            calc = TopQueriesCalc(sql_driver=driver)
+            for result in (
+                await calc.get_top_queries_by_time(limit=100, sort_by="total"),
+                await calc.get_top_queries_by_time(limit=100, sort_by="mean"),
+                await calc.get_top_resource_queries(),
+            ):
+                assert "from_connected_database" in result
+                assert "from_other_database" not in result
+
+        # The index advisor's workload query uses column names that Postgres 12 does not have
+        if version != "postgres:12":
+            workload = await DatabaseTuningAdvisor(local_sql_driver)._get_query_stats(min_calls=1, min_avg_time_ms=0, limit=100)  # pyright: ignore[reportPrivateUsage]
+            queries = " ".join(row["query"] for row in workload)
+            assert "from_connected_database" in queries
+            assert "from_other_database" not in queries
+    finally:
+        async with await psycopg.AsyncConnection.connect(connection_string, autocommit=True) as conn:
+            await conn.execute(f"DROP DATABASE IF EXISTS {other_db}")
+        await cleanup_test_data(local_sql_driver)
