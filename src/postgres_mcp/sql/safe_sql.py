@@ -931,7 +931,10 @@ class SafeSqlDriver(SqlDriver):
             # Strip pg_catalog schema if present
             match = self.PG_CATALOG_PATTERN.match(func_name)
             unqualified_name = match.group(1) if match else func_name
-            if unqualified_name not in self.ALLOWED_FUNCTIONS:
+            # Accept only the two zero-argument spellings used by WAL monitors.
+            parts = tuple(part.sval for part in (node.funcname or ()))
+            archive_status = parts in {("pg_ls_archive_statusdir",), ("pg_catalog", "pg_ls_archive_statusdir")} and not node.args
+            if not archive_status and unqualified_name not in self.ALLOWED_FUNCTIONS:
                 raise ValueError(f"Function {func_name} is not allowed")
 
         # Record names that may be implicit function calls; see _ImplicitCalls.
