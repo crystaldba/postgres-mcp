@@ -2,33 +2,44 @@
 ---
 name: Build and Push Docker Image to DockerHub
 
+# Runs for version tags. To rebuild a release by hand, use "Run workflow" and pick its tag, not a branch.
+# Only a final version (vX.Y.Z) moves the "latest" tag; release candidates (vX.Y.ZrcN) do not.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release (without v prefix)"
-        required: true
-        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.set-version.outputs.VERSION }}
+      version: ${{ steps.set-version.outputs.version }}
+      latest: ${{ steps.set-version.outputs.latest }}
     steps:
-      - name: Set version from tag
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check the tag and set the version
         id: set-version
         run: |
-          if [[ "${{ github.event_name }}" == "push" && \
-                "${{ github.ref_type }}" == "tag" ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="${{ github.event.inputs.version }}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" || ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::Run this on a version tag (vX.Y.Z or vX.Y.ZrcN), not on $GITHUB_REF"
+            exit 1
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          version="${GITHUB_REF_NAME#v}"
+          packaged="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ "$version" != "$packaged" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $packaged in pyproject.toml"
+            exit 1
+          fi
+          latest=true
+          if [[ "$version" == *rc* ]]; then latest=false; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
   build-and-push:
     needs: prepare
@@ -61,9 +72,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: crystaldba/postgres-mcp
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=${{ needs.prepare.outputs.version }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.latest }}
 
       - name: Check directory structure
         run: |

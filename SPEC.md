@@ -1,6 +1,6 @@
 # Postgres MCP Pro — Product Specification
 
-**Revision:** 1 (see [Changelog](#14-changelog)).
+**Revision:** 2 (see [Changelog](#14-changelog)).
 
 This document says what Postgres MCP Pro is for, what it promises, and how to decide whether a change belongs in it.
 It is written for contributors, and especially for AI agents working on the codebase.
@@ -153,7 +153,7 @@ Operators trust this server with their database, so protecting what goes into it
 - `SAFE-3` **Allowlist, not denylist.** Statement types, syntax node types, functions and extensions are permitted only if listed. Anything unknown is rejected. SQL that fails to parse is rejected.
 - `SAFE-4` **No escape from the transaction.** Statements that end or alter the transaction (`COMMIT`, `ROLLBACK`, `BEGIN`, `SET TRANSACTION`, and anything with the same effect) are rejected.
 - `SAFE-5` **Functions.** A function is added to the allowlist only if it cannot write, cannot execute SQL supplied as a string, cannot read or write the database host's file system, cannot open network connections, and cannot change the state of the session or of the database server. The one exception is the `hypopg` functions, which the tuning tools need and which alter only session-local hypothetical indexes. The pull request states why each added function meets this bar and adds a test.
-- `SAFE-13` **Parser agreement.** The database must read a statement the same way the validator did. Every connection has `standard_conforming_strings` forced on, and restricted mode refuses to run on a connection that does not report it on.
+- `SAFE-13` **Parser agreement.** The database must read a statement the same way the validator did. Every connection has `standard_conforming_strings` forced on and `client_encoding` forced to `UTF8` (so the server reads the same characters the validator saw), and restricted mode refuses to run on a connection that does not report both. The exception is a `SQL_ASCII` database, which converts nothing: its sessions use `client_encoding` `SQL_ASCII`, and queries are sent as UTF-8 bytes.
 - `SAFE-6` **Bounded execution.** Restricted-mode statements are subject to a time limit (30 seconds today).
 - `SAFE-7` **All tools, same driver.** Every tool obtains its database access through the mode-aware driver. No tool opens its own path to the database that skips restricted-mode checks.
 - `SAFE-8` **Honest annotations.** A tool is annotated read-only only if it cannot modify the database in the current mode.
@@ -408,7 +408,7 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `IF-3` | The stdio server does not exit when the client closes the stream; Docker containers accumulate. | #194, #175 |
 | `DIST-1` | The latest release (0.3.0) predates Streamable HTTP and several security fixes. | #162, #141, #174 |
 | `DIST-2` | The Docker entrypoint sets a public bind address for SSE but not for Streamable HTTP. | #142 |
-| `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies; `main` fails on Python 3.14. | #237, #204 |
+| `DIST-3` | Release 0.3.0 fails to install with current upstream dependencies. CI runs one Python version. | #237, #204 |
 | `IDX-4` | Candidate generation can take hours on queries with long select lists. The time budget is checked only between search rounds, and candidate generation is not covered by it. † | #239 |
 | `IDX-3` | Recommended `CREATE INDEX` statements use unquoted, unqualified names, so they fail for mixed-case tables. † | |
 | `IDX-2` | The statistics check looks only at manual `ANALYZE`, so a database analyzed only by autovacuum is refused. `analyze_workload_indexes` does not check for `pg_stat_statements`. † | |
@@ -416,9 +416,8 @@ Rows marked † come from a code review and have not been confirmed by a test.
 | `HLTH-2` | The bloat check reports no bloated indexes when none met the 100 MB minimum size. | #211 |
 | `HLTH-4` | Quoted object names are mishandled in health checks. | #109 |
 | `COMPAT-1` | The tests run Postgres 12, 15 and 16. Versions 17, 18 and 19 are not tested. CI runs one Python version. | #204, #205 |
-| `SUP-1` | GitHub reports a large backlog of dependency alerts on the default branch, some critical. None has been triaged. | |
 | `SUP-2` | CI installs without requiring the lock file to be current. † | |
-| `SUP-3` | The release recipe in the `justfile` builds the Python package locally. The Docker workflow can be started by hand from any branch with any version string, and always moves the `latest` tag. | |
+| `SUP-3` | The release recipe in the `justfile` builds the Python package locally, and publishing it to PyPI is a manual step. | |
 | `IF-5` | Inside the Docker image the entrypoint binds SSE to all interfaces without being asked. The README now tells operators to publish the port on loopback only. | |
 | `ARCH-1` | `server.py` contains the schema discovery queries and logic. | |
 | `QA-7` | Database tests are skipped, not failed, when Docker or an image is unavailable, so the suite can pass without running them. | |
@@ -487,3 +486,4 @@ A new revision is recorded when a requirement is added, removed or changed in me
 | Revision | Date | Change |
 |----------|------|--------|
 | 1 | 2026-11-30 | First version. |
+| 2 | 2026-12-23 | `SAFE-13` also covers the client encoding: `UTF8`, or `SQL_ASCII` for a `SQL_ASCII` database. |

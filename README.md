@@ -227,6 +227,11 @@ Postgres MCP Pro supports multiple *access modes* to give you control over the o
 
 To use restricted mode, replace `--access-mode=unrestricted` with `--access-mode=restricted` in the configuration examples above.
 
+##### Database Encoding
+
+The server always talks to the database in UTF-8 and ignores any `client_encoding` you configure.
+In a `SQL_ASCII` database, where text can be in any encoding, bytes that are not valid UTF-8 are shown as `\xNN` (or `�` inside JSON values).
+
 
 #### Other MCP Clients
 
