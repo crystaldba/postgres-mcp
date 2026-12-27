@@ -233,16 +233,38 @@ async def get_object_details(
                 else []
             )
 
-            # Get constraints
+            # Get constraints from pg_catalog so constraints are scoped to the exact table
+            # (pg_constraint names are unique per table, not per schema) and visible to
+            # SELECT-only roles (information_schema.table_constraints omits SELECT-only tables).
             con_rows = await SafeSqlDriver.execute_param_query(
                 sql_driver,
                 """
-                SELECT tc.constraint_name, tc.constraint_type, kcu.column_name
-                FROM information_schema.table_constraints AS tc
-                LEFT JOIN information_schema.key_column_usage AS kcu
-                  ON tc.constraint_name = kcu.constraint_name
-                 AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_schema = {} AND tc.table_name = {}
+                SELECT
+                    con.conname AS constraint_name,
+                    CASE con.contype
+                        WHEN 'p' THEN 'PRIMARY KEY'
+                        WHEN 'u' THEN 'UNIQUE'
+                        WHEN 'f' THEN 'FOREIGN KEY'
+                        WHEN 'c' THEN 'CHECK'
+                        WHEN 'x' THEN 'EXCLUSION'
+                        WHEN 't' THEN 'TRIGGER'
+                        WHEN 'n' THEN 'NOT NULL'
+                        ELSE con.contype::text
+                    END AS constraint_type,
+                    a.attname AS column_name
+                FROM pg_catalog.pg_constraint AS con
+                JOIN pg_catalog.pg_class AS c
+                  ON c.oid = con.conrelid
+                JOIN pg_catalog.pg_namespace AS n
+                  ON n.oid = c.relnamespace
+                LEFT JOIN pg_catalog.pg_attribute AS a
+                  ON a.attrelid = con.conrelid
+                 AND a.attnum = ANY(con.conkey)
+                 AND NOT a.attisdropped
+                WHERE n.nspname = {}
+                  AND c.relname = {}
+                  AND con.conrelid <> 0
+                ORDER BY con.conname, array_position(con.conkey, a.attnum)
                 """,
                 [schema_name, object_name],
             )
