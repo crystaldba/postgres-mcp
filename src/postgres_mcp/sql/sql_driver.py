@@ -1,5 +1,6 @@
 """SQL driver adapter for PostgreSQL connections."""
 
+import asyncio
 import json
 import logging
 import re
@@ -253,6 +254,8 @@ class DbConnPool:
         self.pool: AsyncConnectionPool | None = None
         self._is_valid = False
         self._last_error = None
+        self._connect_lock = asyncio.Lock()
+        self._failed_attempts = 0
 
     async def pool_connect(self, connection_url: Optional[str] = None) -> AsyncConnectionPool:
         """Initialize connection pool with retry logic."""
@@ -260,6 +263,17 @@ class DbConnPool:
         if self.pool and self._is_valid:
             return self.pool
 
+        # Concurrent callers must share one pool rather than close each other's.
+        failed_attempts = self._failed_attempts
+        async with self._connect_lock:
+            if self.pool and self._is_valid:
+                return self.pool
+            if self._failed_attempts != failed_attempts:
+                # The attempt we waited for failed; repeating it would take another 30 seconds.
+                raise ValueError(f"Connection attempt failed: {obfuscate_password(self._last_error)}")
+            return await self._create_pool(connection_url)
+
+    async def _create_pool(self, connection_url: Optional[str]) -> AsyncConnectionPool:
         url = connection_url or self.connection_url
         self.connection_url = url
         if not url:
@@ -277,6 +291,8 @@ class DbConnPool:
                 min_size=1,
                 max_size=5,
                 open=False,  # Don't connect immediately, let's do it explicitly
+                check=AsyncConnectionPool.check_connection,  # Replace connections lost while idle
+                reconnect_timeout=30,  # Keep the backoff short so queries work soon after an outage
                 configure=configure_pooled_connection,
                 reset=reset_pooled_connection,
                 kwargs=dict(POOLED_CONNECTION_KWARGS),
@@ -296,6 +312,7 @@ class DbConnPool:
         except Exception as e:
             self._is_valid = False
             self._last_error = str(e)
+            self._failed_attempts += 1
 
             # Clean up failed pool
             await self.close()
@@ -401,11 +418,8 @@ class SqlDriver:
                 # Direct connection approach
                 return await self._execute_with_connection(self.conn, query, params, force_readonly=force_readonly)
         except Exception as e:
-            # Mark pool as invalid if there was a connection issue
-            if self.conn and self.is_pool:
-                self.conn._is_valid = False  # type: ignore
-                self.conn._last_error = str(e)  # type: ignore
-            elif self.conn and not self.is_pool:
+            # The pool replaces broken connections itself, and other requests may be using it.
+            if self.conn and not self.is_pool:
                 self.conn = None
 
             raise e
