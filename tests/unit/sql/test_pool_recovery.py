@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import uuid
 from typing import Any
 from typing import Generator
 from unittest.mock import AsyncMock
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import psycopg
 import pytest
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from utils import create_postgres_container
 from utils import selected_postgres_versions
@@ -21,8 +23,10 @@ from postgres_mcp.sql.sql_driver import SqlDriver
 # Optional override: point at an existing database instead of starting a container per version.
 DATABASE_URI = os.environ.get("DATABASE_URI")
 
-# Identifies the backends opened by the code under test.
-APPLICATION_NAME = "postgres-mcp-pool-recovery-test"
+# Unique per run, so the tests leave other sessions and tables in a shared database alone.
+RUN_ID = uuid.uuid4().hex[:8]
+APPLICATION_NAME = f"postgres-mcp-pool-recovery-test-{RUN_ID}"
+LOCKED_TABLE = sql.Identifier(f"locked_table_{RUN_ID}")
 
 
 @pytest.fixture(scope="module", params=[None] if DATABASE_URI else selected_postgres_versions())
@@ -91,7 +95,7 @@ async def test_restricted_mode_is_read_only_after_connection_loss(database_uri: 
     [
         ("SELECT * FROM no_such_table", psycopg.errors.UndefinedTable),
         # An OperationalError in psycopg, although the connection is fine.
-        ("LOCK TABLE locked_table IN ACCESS SHARE MODE NOWAIT", psycopg.errors.LockNotAvailable),
+        (f"LOCK TABLE locked_table_{RUN_ID} IN ACCESS SHARE MODE NOWAIT", psycopg.errors.LockNotAvailable),
     ],
 )
 async def test_query_error_keeps_pool(database_uri: str, query: Any, error: type[Exception]):
@@ -99,9 +103,9 @@ async def test_query_error_keeps_pool(database_uri: str, query: Any, error: type
     driver = SqlDriver(conn=pool)
     async with await psycopg.AsyncConnection.connect(database_uri) as admin:
         try:
-            await admin.execute("CREATE TABLE IF NOT EXISTS locked_table (id int)")
+            await admin.execute(sql.SQL("CREATE TABLE {} (id int)").format(LOCKED_TABLE))
             await admin.commit()
-            await admin.execute("LOCK TABLE locked_table")
+            await admin.execute(sql.SQL("LOCK TABLE {}").format(LOCKED_TABLE))
             await _value(driver, "SELECT 1")
             pool_before = pool.pool
 
@@ -112,6 +116,9 @@ async def test_query_error_keeps_pool(database_uri: str, query: Any, error: type
             assert pool.pool is pool_before
         finally:
             await pool.close()
+            await admin.rollback()
+            await admin.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(LOCKED_TABLE))
+            await admin.commit()
 
 
 @pytest.mark.asyncio
@@ -123,7 +130,10 @@ async def test_late_error_from_replaced_pool_keeps_new_pool(database_uri: str):
             await _value(driver, "SELECT 1")
             late = asyncio.create_task(driver.execute_query("SELECT pg_sleep(60)"))
             for _ in range(100):
-                cursor = await admin.execute("SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)' AND state = 'active'")
+                cursor = await admin.execute(
+                    "SELECT pid FROM pg_stat_activity WHERE application_name = %s AND query = 'SELECT pg_sleep(60)' AND state = 'active'",
+                    [APPLICATION_NAME],
+                )
                 backend = await cursor.fetchone()
                 if backend:
                     break
